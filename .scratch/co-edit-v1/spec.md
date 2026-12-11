@@ -1,6 +1,10 @@
 # Spec: Global `co-edit` Multi-Column Document Co-Editing Skill (v1)
 
-Status: ready-for-agent
+Status: resolved
+
+## Resolution
+
+All six [implementation tickets](issues/) are resolved on `integration/co-edit-v1`. Integration review fixes landed in `9d1e94b`; 37 tests, Ruff, mypy, and import-linter passed. Browser checks used a mock Hub rather than waking a real conversation. See [the skill workflow](../../SKILL.md) and [the v1 schema](../../references/schema.md).
 
 ## Problem Statement
 
