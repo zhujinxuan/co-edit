@@ -1,0 +1,316 @@
+"""Load per-draft manifests, grouped hunks, and review metadata from disk."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from base64 import b64encode
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import Any
+from urllib.parse import quote
+
+from .assets import normalize_asset_mounts, resolve_asset_reference, static_asset_url
+from .docx_source import WordSource
+from .ui_template import ProposalFigure, _paragraphs_html, render_page, sanitize_source_html
+
+_FIGURE_MIMES = {
+    ".gif": "image/gif",
+    ".jpeg": "image/jpeg",
+    ".jpg": "image/jpeg",
+    ".png": "image/png",
+    ".svg": "image/svg+xml",
+    ".webp": "image/webp",
+}
+
+
+def read_json(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def atomic_write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = None
+    try:
+        with NamedTemporaryFile(
+            mode="w", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", encoding="utf-8", delete=False,
+        ) as stream:
+            tmp = Path(stream.name)
+            json.dump(data, stream, ensure_ascii=False, indent=2, allow_nan=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
+def _normalize_columns(raw_columns: list[dict] | None, has_multi_proposals: list[str], has_notes: bool) -> list[dict]:
+    if raw_columns:
+        cols = []
+        for col in raw_columns:
+            cols.append({
+                "id": str(col["id"]),
+                "label": str(col["label"]),
+                "role": str(col["role"]),
+                "default_visible": col.get("default_visible", True),
+                "weight": col.get("weight", 4),
+            })
+        return cols
+
+    cols = [
+        {"id": "source", "label": "原文上下文", "role": "source", "default_visible": True, "weight": 5},
+    ]
+    if has_notes:
+        cols.append({"id": "notes", "label": "编辑评注", "role": "notes", "default_visible": False, "weight": 3})
+    if has_multi_proposals:
+        for key in has_multi_proposals:
+            cols.append({"id": key, "label": key, "role": "proposal", "default_visible": True, "weight": 4})
+    else:
+        cols.append({"id": "proposal", "label": "建议改文", "role": "proposal", "default_visible": True, "weight": 4})
+    cols.append({"id": "comment", "label": "我的批注", "role": "comment", "default_visible": True, "weight": 3})
+    return cols
+
+
+def manifest_path(workspace_dir: Path) -> Path:
+    native = workspace_dir / "coedit.json"
+    legacy = workspace_dir / "review.json"
+    return legacy if not native.is_file() and legacy.is_file() else native
+
+
+def _hunk_files(directory: Path, pattern: str) -> list[Path]:
+    return sorted(
+        p for p in directory.glob(pattern)
+        if not p.name.startswith(".") and not p.name.endswith(".tmp.json") and p.is_file()
+    )
+
+
+def read_manifest(workspace_dir: Path) -> dict[str, Any]:
+    path = manifest_path(workspace_dir)
+    if not path.is_file():
+        raise FileNotFoundError(f"No coedit.json (or review.json) found in {workspace_dir}")
+    manifest = read_json(path)
+    if not isinstance(manifest, dict):
+        raise ValueError(f"{path.name} must contain a JSON object")
+    if path.name == "coedit.json":
+        return manifest
+    # Legacy kangping wind-edit-review compatibility.
+    return {
+        "workspace_id": workspace_dir.name,
+        "title": manifest.get("title") or workspace_dir.name,
+        "intro": manifest.get("intro", ""),
+        "baseline_docx": manifest.get("baseline_docx", ""),
+        "groups": [
+            {"id": p.stem, "title": p.stem, "file": p.name} for p in _hunk_files(workspace_dir, "hunks-*.json")
+        ],
+        "history_file": "history.json" if (workspace_dir / "history.json").is_file() else "",
+        "refs": manifest.get("refs", []),
+    }
+
+
+def workspace_groups(workspace_dir: Path, manifest: dict[str, Any]) -> list[dict]:
+    groups = manifest.get("groups")
+    if groups:
+        return groups
+    return [
+        {"id": p.stem, "title": p.stem, "file": f"hunks/{p.name}"}
+        for p in _hunk_files(workspace_dir / "hunks", "*.json")
+    ]
+
+
+def load_workspace(
+    workspace_dir: Path,
+    *,
+    assets_dir: Path | None,
+    assets_url_prefix: str = "assets",
+    mounts_url_prefix: str = "/mounts",
+    output_dir: Path | None = None,
+    inline_assets: bool = False,
+    server_mode: bool = False,
+    default_session_id: str = "",
+    workspace_name: str | None = None,
+    url_prefix: str = "",
+) -> tuple[str, dict]:
+    """Load coedit.json (or legacy review.json) and render full HTML + metadata."""
+    manifest = read_manifest(workspace_dir)
+
+    workspace_id = workspace_name or str(manifest.get("workspace_id") or workspace_dir.name)
+    title = str(manifest.get("title") or workspace_id)
+    intro = str(manifest.get("intro") or "")
+    asset_mounts = normalize_asset_mounts(workspace_dir, manifest.get("asset_mounts"))
+    local_assets_dir = assets_dir if assets_dir is not None else workspace_dir / "assets"
+    static_dir = output_dir if output_dir is not None else workspace_dir
+
+    def proposal_blocks(value: object, where: str) -> list[str | ProposalFigure]:
+        if isinstance(value, str):
+            return [value]
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise ValueError(f"{where} must be text or a list of paragraphs and figures")
+
+        blocks: list[str | ProposalFigure] = []
+        for index, block in enumerate(value):
+            if isinstance(block, str):
+                blocks.append(block)
+                continue
+            at = f"{where}[{index}]"
+            if not isinstance(block, dict) or block.get("type") != "figure":
+                raise ValueError(f"{at} must be a paragraph or a figure block")
+            src, alt, caption = block.get("src"), block.get("alt", ""), block.get("caption", "")
+            if not isinstance(src, str):
+                raise ValueError(f"{at}.src must be an assets/<file> or mounts/<alias>/<file> reference")
+            if not isinstance(alt, str) or not isinstance(caption, str):
+                raise ValueError(f"{at}.alt and {at}.caption must be text")
+            target = resolve_asset_reference(src, assets_dir=local_assets_dir, asset_mounts=asset_mounts)
+            mime = _FIGURE_MIMES.get(target.suffix.lower()) if target is not None else None
+            if target is None or mime is None:
+                raise ValueError(f"{at}.src does not resolve to a supported image: {src!r}")
+            if inline_assets:
+                encoded = b64encode(target.read_bytes()).decode("ascii")
+                url = f"data:{mime};base64,{encoded}"
+            elif server_mode:
+                namespace, _, tail = src.partition("/")
+                prefix = assets_url_prefix if namespace == "assets" else mounts_url_prefix
+                url = f"{prefix.rstrip('/')}/{quote(tail)}"
+            else:
+                url = static_asset_url(target, static_dir)
+            blocks.append(ProposalFigure(src=url, alt=alt, caption=caption))
+        return blocks
+
+    baseline_raw = manifest.get("baseline_docx") or ""
+    source_name = ""
+    source_sha = ""
+    word_source: WordSource | None = None
+    if baseline_raw:
+        docx_path = Path(baseline_raw)
+        if not docx_path.is_absolute():
+            docx_path = (workspace_dir / docx_path).resolve()
+        if not docx_path.is_file():
+            raise FileNotFoundError(f"baseline_docx not found: {docx_path}")
+        source_name = docx_path.name
+        source_sha = _sha256_file(docx_path)
+        word_source = WordSource(
+            docx_path,
+            assets_dir=local_assets_dir,
+            assets_url_prefix=assets_url_prefix if server_mode else static_asset_url(local_assets_dir, static_dir),
+            inline_assets=inline_assets,
+        )
+
+    all_proposal_keys: list[str] = []
+    has_any_notes = False
+    loaded_groups: list[dict] = []
+    hunk_anchor_metadata: dict[str, dict] = {}
+    rev_hasher = hashlib.sha256()
+    rev_hasher.update(source_sha.encode("utf-8"))
+    rev_hasher.update(json.dumps(manifest, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+
+    for g in workspace_groups(workspace_dir, manifest):
+        gid = str(g["id"])
+        gtitle = str(g.get("title") or gid)
+        if "hunks" in g:
+            rows = g["hunks"]
+        else:
+            hfile = workspace_dir / g["file"]
+            raw_bytes = hfile.read_bytes()
+            rev_hasher.update(raw_bytes)
+            rows = json.loads(raw_bytes.decode("utf-8-sig"))
+
+        hunks_out: list[dict] = []
+        for idx, row in enumerate(rows):
+            hid = str(row["id"])
+            where = f"{gid}[{idx}]"
+            notes = list(row.get("notes") or [])
+            if notes:
+                has_any_notes = True
+
+            # Build source HTML from DOCX anchors and/or inline source text
+            source_parts: list[str] = []
+            if row.get("anchors"):
+                if word_source is None:
+                    raise ValueError(f"{where} declares 'anchors' but baseline_docx is not configured")
+                for j, anchor in enumerate(row["anchors"]):
+                    source_parts.append(word_source.render_anchor(anchor, f"{where}.anchors[{j}]"))
+            if row.get("source"):
+                src_val = row["source"]
+                if isinstance(src_val, list):
+                    source_parts.append(f'<blockquote class="source-quote">{_paragraphs_html(src_val)}</blockquote>')
+                elif isinstance(src_val, str):
+                    source_parts.append(f'<blockquote class="source-quote">{_paragraphs_html([src_val])}</blockquote>')
+            if row.get("source_html"):
+                source_parts.append(sanitize_source_html(str(row["source_html"])))
+            source_html = "".join(source_parts) or '<p class="review-meta">（无原文内容）</p>'
+
+            # Normalize proposals: dict (multi-scheme) or list (single proposal)
+            proposals: dict[str, list[str | ProposalFigure]] = {}
+            if isinstance(row.get("proposals"), dict):
+                for k, v in row["proposals"].items():
+                    if k not in all_proposal_keys:
+                        all_proposal_keys.append(k)
+                    proposals[k] = proposal_blocks(v, f"{where}.proposals[{k!r}]")
+            elif "proposal" in row:
+                proposals["proposal"] = proposal_blocks(row["proposal"], f"{where}.proposal")
+
+            anchor_metadata = {key: row[key] for key in ("para_id", "anchor_meta") if key in row}
+            if anchor_metadata:
+                hunk_anchor_metadata[hid] = anchor_metadata
+            hunks_out.append({
+                "id": hid,
+                "title": str(row.get("title") or hid),
+                "status": str(row.get("status") or ""),
+                "source_html": source_html,
+                "notes": notes,
+                "proposals": proposals,
+                **anchor_metadata,
+            })
+        loaded_groups.append({"id": gid, "title": gtitle, "hunks": hunks_out})
+
+    columns = _normalize_columns(manifest.get("columns"), all_proposal_keys, has_any_notes)
+    history: list[dict] = []
+    if manifest.get("history_file"):
+        hp = workspace_dir / manifest["history_file"]
+        if hp.is_file():
+            history = read_json(hp)
+    elif isinstance(manifest.get("history"), list):
+        history = manifest["history"]
+
+    refs = list(manifest.get("refs") or [])
+    review_revision = rev_hasher.hexdigest()
+
+    html = render_page(
+        workspace_id=workspace_id,
+        title=title,
+        intro=intro,
+        source_name=source_name,
+        source_sha=source_sha,
+        review_revision=review_revision,
+        columns=columns,
+        groups=loaded_groups,
+        references=refs,
+        history=history,
+        server_mode=server_mode,
+        default_session_id=str(manifest.get("session_id") or default_session_id),
+        url_prefix=url_prefix,
+    )
+    meta = {
+        "workspace_id": workspace_id,
+        "title": title,
+        "source_name": source_name,
+        "source_sha256": source_sha,
+        "review_revision": review_revision,
+        "columns": columns,
+        "asset_mounts": asset_mounts,
+        "hunk_titles": {h["id"]: h["title"] for g in loaded_groups for h in g["hunks"]},
+        "hunk_anchor_metadata": hunk_anchor_metadata,
+    }
+    return html, meta

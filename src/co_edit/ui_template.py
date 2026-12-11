@@ -114,6 +114,17 @@ button {
 button:hover:not(:disabled) { filter: brightness(.96); }
 button:disabled { cursor: default; opacity: .55; }
 button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+.launcher { max-width: 54rem; }
+.launcher h1 { color: var(--accent); }
+.launcher .enter-review {
+  background: var(--accent);
+  color: #fff;
+  border-radius: .35rem;
+  padding: .34rem .72rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+.launcher .enter-review:hover { filter: brightness(.96); }
 button.push-btn { background: #166534; color: #fff; border-color: #166534; }
 button.filter-pill { background: #f4f7fa; border-color: var(--border); color: var(--muted); font-weight: 500; }
 button.filter-pill.active { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 650; }
@@ -421,8 +432,11 @@ APP_SCRIPT = r"""
   const cfg = JSON.parse(document.getElementById("coedit-config").textContent);
   const columns = cfg.columns;
   const serverMode = Boolean(cfg.server_mode);
-  const storageKey = `coedit_state_${cfg.workspace_id}_${cfg.review_revision.slice(0, 12)}`;
-  const colPrefKey = `coedit_cols_${cfg.workspace_id}`;
+  const apiUrl = endpoint => `${cfg.url_prefix}/api/${endpoint}`;
+  const workspaceStorageKey = key => `coedit:${cfg.workspace_id}:${key}`;
+  const storageKey = workspaceStorageKey(`state:${cfg.review_revision.slice(0, 12)}`);
+  const colPrefKey = workspaceStorageKey("columns");
+  const dockPrefKey = workspaceStorageKey("dock");
 
   const hunks = Array.from(document.querySelectorAll("article.review-section[data-hunk-id]"));
   const stateStatus = document.getElementById("state-status");
@@ -433,6 +447,7 @@ APP_SCRIPT = r"""
   const dock = document.getElementById("column-dock");
   const dockToggleBtn = document.getElementById("dock-toggle");
   const dockCount = document.getElementById("dock-count");
+  try { dock.classList.toggle("collapsed", localStorage.getItem(dockPrefKey) === "collapsed"); } catch {}
 
   let visibleCols = new Set(columns.filter(c => c.default_visible !== false).map(c => c.id));
   try {
@@ -509,7 +524,8 @@ APP_SCRIPT = r"""
     applyColumnVisibility();
   });
   dockToggleBtn.addEventListener("click", () => {
-    dock.classList.toggle("collapsed");
+    const collapsed = dock.classList.toggle("collapsed");
+    try { localStorage.setItem(dockPrefKey, collapsed ? "collapsed" : "expanded"); } catch {}
   });
 
   function readUiState() {
@@ -583,7 +599,7 @@ APP_SCRIPT = r"""
 
     const doSave = async () => {
       try {
-        const res = await fetch("/api/state", {
+        const res = await fetch(apiUrl("state"), {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify(payload)
@@ -698,7 +714,7 @@ APP_SCRIPT = r"""
     }
   });
 
-  // Backend init, Live-Push & SSE
+  // Load state and listen for changes independently of the live-push Hub.
   async function initBackend() {
     if (!serverMode) {
       try {
@@ -709,13 +725,24 @@ APP_SCRIPT = r"""
     }
 
     try {
-      const res = await fetch("/api/state");
+      const res = await fetch(apiUrl("state"));
       if (res.ok) {
         const diskState = await res.json();
         if (diskState && diskState.items) applyStateToUi(diskState);
       }
     } catch {}
 
+    try {
+      const es = new EventSource(apiUrl("events"));
+      es.addEventListener("reload", () => {
+        document.getElementById("reload-banner")?.classList.add("visible");
+      });
+    } catch {}
+
+    initLivePush();
+  }
+
+  function initLivePush() {
     const hubBadge = document.getElementById("hub-badge");
     const sessionSelect = document.getElementById("push-session-select");
     const sessionManual = document.getElementById("push-session-manual");
@@ -724,7 +751,7 @@ APP_SCRIPT = r"""
 
     async function loadSessions() {
       try {
-        const res = await fetch("/api/live-push/sessions");
+        const res = await fetch(apiUrl("live-push/sessions"));
         const data = await res.json();
         if (data.hub_online) {
           hubBadge.textContent = `live-push 在线 (${data.sessions.length} 会话)`;
@@ -765,7 +792,7 @@ APP_SCRIPT = r"""
       }
       pushBtn.disabled = true;
       try {
-        const res = await fetch("/api/live-push/send", {
+        const res = await fetch(apiUrl("live-push/send"), {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ session_id: sessionId, harness: harness || undefined })
@@ -782,15 +809,7 @@ APP_SCRIPT = r"""
       }
     });
 
-    await loadSessions();
-
-    // SSE reload notification
-    try {
-      const es = new EventSource("/api/events");
-      es.addEventListener("reload", () => {
-        document.getElementById("reload-banner")?.classList.add("visible");
-      });
-    } catch {}
+    loadSessions();
   }
 
   applyColumnVisibility();
@@ -904,6 +923,32 @@ def render_proposal_body(values: list[str | ProposalFigure]) -> str:
     return html_out
 
 
+def render_launcher(entries: list[tuple[str, str, str]]) -> str:
+    """Render (workspace URL, title, optional source filename) as a navigable index."""
+    cards = []
+    for url, title, source in entries:
+        link = escape(url)
+        cards.append(
+            '<article class="review-section"><div class="hunk-header">'
+            f'<div><h2>{escape(title)}</h2><span class="badge">{link}</span> '
+            f'<span class="badge">{escape(source) if source else "纯文本"}</span></div>'
+            f'<a class="enter-review" href="{link}">进入审阅 →</a></div></article>'
+        )
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>co-edit 审阅工作区</title>
+<style>{STYLE}</style>
+</head>
+<body><main class="launcher">
+<header class="top-header"><h1>co-edit 审阅工作区</h1></header>
+<section class="review-group" aria-label="工作区">{"".join(cards)}</section>
+</main></body>
+</html>"""
+
+
 def render_page(
     *,
     workspace_id: str,
@@ -918,6 +963,7 @@ def render_page(
     history: list[dict],
     server_mode: bool,
     default_session_id: str = "",
+    url_prefix: str = "",
 ) -> str:
     proposal_cols = [c for c in columns if c["role"] == "proposal"]
     multi_scheme = len(proposal_cols) > 1
@@ -1076,6 +1122,7 @@ def render_page(
             "review_revision": review_revision,
             "columns": columns,
             "server_mode": server_mode,
+            "url_prefix": url_prefix,
         },
         ensure_ascii=False,
     ).replace("<", "\\u003c")

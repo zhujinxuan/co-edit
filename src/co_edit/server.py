@@ -1,0 +1,380 @@
+"""Loopback HTTP transport for named draft workspaces."""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import os
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from shutil import copyfileobj
+from threading import Event, Lock
+from time import monotonic
+from typing import Any
+from urllib.parse import unquote
+from xml.etree.ElementTree import ParseError
+from zipfile import BadZipFile
+
+from . import live_push
+from .assets import normalize_asset_mounts, resolve_asset_reference
+from .ui_template import render_launcher
+from .workspace import atomic_write_json, load_workspace, manifest_path, read_json, read_manifest, workspace_groups
+
+_WORKSPACE_NAME = re.compile(r"[a-zA-Z0-9_-]+")
+_STATE_SCHEMA = "coedit-state/v1"
+
+
+@dataclass(frozen=True)
+class WorkspaceMount:
+    """One URL namespace and its corresponding on-disk draft."""
+
+    name: str
+    directory: Path
+    _state_lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
+
+    @property
+    def url_prefix(self) -> str:
+        return f"/w/{self.name}"
+
+    @property
+    def assets_dir(self) -> Path:
+        return self.directory / "assets"
+
+    @property
+    def state_path(self) -> Path:
+        return self.directory / "state.json"
+
+    def render(self, default_session_id: str = "") -> tuple[str, dict]:
+        return load_workspace(
+            self.directory,
+            assets_dir=self.assets_dir,
+            assets_url_prefix=f"{self.url_prefix}/assets",
+            mounts_url_prefix=f"{self.url_prefix}/mounts",
+            server_mode=True,
+            default_session_id=default_session_id,
+            workspace_name=self.name,
+            url_prefix=self.url_prefix,
+        )
+
+    def read_state(self) -> dict:
+        # On Windows the destination cannot be replaced while our own reader has it open.
+        with self._state_lock:
+            try:
+                return read_json(self.state_path)
+            except FileNotFoundError:
+                return {"schema": _STATE_SCHEMA, "items": {}}
+
+    def write_state(self, payload: dict) -> None:
+        with self._state_lock:
+            atomic_write_json(self.state_path, payload)
+
+    def revision_files(self) -> tuple[tuple[Path, int, int], ...]:
+        paths = {manifest_path(self.directory)}
+        try:
+            manifest = read_manifest(self.directory)
+            for group in workspace_groups(self.directory, manifest):
+                if isinstance(group, dict) and "hunks" not in group and isinstance(group.get("file"), str):
+                    path = self.directory / group["file"]
+                    if path.name != "state.json" and not path.name.endswith((".tmp", ".tmp.json")):
+                        paths.add(path)
+        except (OSError, ValueError, TypeError):
+            # The manifest itself is still tracked while an editor is replacing or fixing it.
+            pass
+        fingerprint = []
+        for path in sorted(paths):
+            try:
+                info = path.stat()
+            except OSError:
+                continue
+            fingerprint.append((path, info.st_mtime_ns, info.st_size))
+        return tuple(fingerprint)
+
+
+def _checked_name(name: object) -> str:
+    if not isinstance(name, str) or not _WORKSPACE_NAME.fullmatch(name):
+        raise ValueError(f"invalid workspace name {name!r}: use letters, numbers, '-' or '_'")
+    return name
+
+
+def _mount_workspaces(workspaces: Sequence[str | Path]) -> dict[str, WorkspaceMount]:
+    mounts: dict[str, WorkspaceMount] = {}
+    directories: set[Path] = set()
+    for argument in workspaces:
+        path = argument
+        name = ""
+        if isinstance(argument, str):
+            prefix, separator, suffix = argument.partition("=")
+            if separator:
+                name = _checked_name(prefix)
+                if not suffix:
+                    raise ValueError(f"missing directory for workspace {name!r}")
+                path = suffix
+        directory = Path(path).resolve()
+        manifest = read_manifest(directory)
+        name = name or _checked_name(manifest.get("workspace_id", directory.name))
+        if name in mounts:
+            raise ValueError(f"duplicate workspace name {name!r}")
+        if directory in directories:
+            raise ValueError(f"duplicate workspace directory: {directory}")
+        mounts[name] = WorkspaceMount(name, directory)
+        directories.add(directory)
+    if not mounts:
+        raise ValueError("at least one workspace is required")
+    return mounts
+
+
+class WorkspaceServer(ThreadingHTTPServer):
+    """HTTP server whose shutdown wakes and joins its SSE request handlers."""
+
+    daemon_threads = False
+
+    def __init__(self, mounts: dict[str, WorkspaceMount], port: int, default_session_id: str):
+        self.mounts = mounts
+        self.default_session_id = default_session_id
+        self.stopping = Event()
+        super().__init__(("127.0.0.1", port), WorkspaceRequestHandler)
+
+    def shutdown(self) -> None:
+        self.stopping.set()
+        super().shutdown()
+
+    def server_close(self) -> None:
+        self.stopping.set()
+        super().server_close()
+
+
+def create_server(
+    workspaces: Sequence[str | Path], *, port: int = 0, default_session_id: str = "",
+) -> WorkspaceServer:
+    """Bind a loopback server without starting its request loop.
+
+    Run serve_forever in a separate thread to later call shutdown, then server_close.
+    Workspaces take the same directory or name=directory syntax as the CLI.
+    """
+    return WorkspaceServer(_mount_workspaces(workspaces), port, default_session_id)
+
+
+class WorkspaceRequestHandler(BaseHTTPRequestHandler):
+    server: WorkspaceServer
+    timeout = 5.0
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        pass
+
+    def _local_request(self) -> bool:
+        # The bind address alone does not stop a browser from using a DNS-rebound Host.
+        hosts = self.headers.get_all("Host") or []
+        port = self.server.server_address[1]
+        allowed = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        if port == 80:
+            allowed.update(("127.0.0.1", "localhost"))
+        if len(hosts) == 1 and (host := hosts[0].lower()) in allowed:
+            origins = self.headers.get_all("Origin") or []
+            if not origins or (len(origins) == 1 and origins[0].lower() == f"http://{host}"):
+                return True
+        self.send_error(403, "Loopback Host and same-origin requests only")
+        return False
+
+    def _workspace_route(self, path: str) -> tuple[WorkspaceMount | None, str]:
+        if path.startswith("/w/"):
+            name, slash, route = path[3:].partition("/")
+            if slash:
+                return self.server.mounts.get(name), route
+        return None, ""
+
+    def _send(self, code: int, content_type: str, body: bytes) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_json(self, code: int, body: dict) -> None:
+        self._send(code, "application/json; charset=utf-8", json.dumps(body, ensure_ascii=False).encode("utf-8"))
+
+    def _send_html(self, html: str) -> None:
+        self._send(200, "text/html; charset=utf-8", html.encode("utf-8"))
+
+    def _launcher(self) -> None:
+        if len(self.server.mounts) == 1:
+            mount = next(iter(self.server.mounts.values()))
+            self.send_response(302)
+            self.send_header("Location", f"{mount.url_prefix}/")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        entries = []
+        for mount in self.server.mounts.values():
+            try:
+                manifest = read_manifest(mount.directory)
+            except (OSError, ValueError):
+                # Keep the other drafts accessible while this draft is being edited.
+                manifest = {}
+            title = str(manifest.get("title") or mount.name)
+            source = Path(str(manifest.get("baseline_docx") or "")).name
+            entries.append((mount.url_prefix + "/", title, source))
+        self._send_html(render_launcher(entries))
+
+    def _send_asset(self, mount: WorkspaceMount, route: str) -> None:
+        try:
+            reference = unquote(route, errors="strict")
+            mounts = {}
+            if route.startswith("mounts/"):
+                manifest = read_manifest(mount.directory)
+                mounts = normalize_asset_mounts(mount.directory, manifest.get("asset_mounts"))
+            target = resolve_asset_reference(reference, assets_dir=mount.assets_dir, asset_mounts=mounts)
+            if target is None:
+                self.send_error(404)
+                return
+            stream = target.open("rb")
+        except (OSError, RuntimeError, ValueError):
+            self.send_error(404)
+            return
+        with stream:
+            length = os.fstat(stream.fileno()).st_size
+            content_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(length))
+            # Content may also be opened as a top-level document rather than as an <img>.
+            self.send_header("Content-Security-Policy", "sandbox; default-src 'none'")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            copyfileobj(stream, self.wfile)
+
+    def _events(self, mount: WorkspaceMount) -> None:
+        fingerprint = mount.revision_files()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(b": connected\n\n")
+            last_send = monotonic()
+            while not self.server.stopping.wait(0.25):
+                current = mount.revision_files()
+                now = monotonic()
+                if current != fingerprint:
+                    fingerprint = current
+                    self.wfile.write(b"event: reload\ndata: {}\n\n")
+                    last_send = now
+                elif now - last_send >= 1:
+                    self.wfile.write(b": keep-alive\n\n")
+                    last_send = now
+        except OSError:
+            # Disconnected or non-reading EventSource client.
+            return
+
+    def do_GET(self) -> None:
+        if not self._local_request():
+            return
+        path = self.path.partition("?")[0]
+        if path == "/":
+            self._launcher()
+            return
+        if path == "/api/live-push/sessions":
+            self._send_json(200, live_push.live_push_sessions())
+            return
+        mount, route = self._workspace_route(path)
+        if mount is None:
+            self.send_error(404)
+        else:
+            self._get_workspace(mount, route)
+
+    def _get_workspace(self, mount: WorkspaceMount, route: str) -> None:
+        if route in ("", "index.html"):
+            try:
+                html, _ = mount.render(self.server.default_session_id)
+            except (OSError, ValueError, KeyError, TypeError, BadZipFile, ParseError) as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+            else:
+                self._send_html(html)
+        elif route.startswith(("assets/", "mounts/")):
+            self._send_asset(mount, route)
+        elif route == "api/state":
+            try:
+                state = mount.read_state()
+            except (OSError, ValueError) as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+            else:
+                self._send_json(200, state)
+        elif route == "api/events":
+            self._events(mount)
+        elif route == "api/live-push/sessions":
+            self._send_json(200, live_push.live_push_sessions())
+        else:
+            self.send_error(404)
+
+    def _read_payload(self) -> dict | None:
+        if self.headers.get_content_type() != "application/json":
+            self._send_json(415, {"ok": False, "error": "application/json required"})
+            return None
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+            if length <= 0:
+                raise ValueError("expected a body")
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                raise ValueError("incomplete request body")
+            payload = json.loads(raw)
+            if not isinstance(payload, dict):
+                raise ValueError("expected a JSON object")
+        except (OSError, ValueError, OverflowError, RecursionError):
+            self._send_json(400, {"ok": False, "error": "invalid JSON object"})
+            return None
+        return payload
+
+    def _save_state(self, mount: WorkspaceMount, payload: dict) -> None:
+        items = payload.get("items")
+        if payload.get("schema") != _STATE_SCHEMA or not isinstance(items, dict) or not all(
+            isinstance(row, dict) and all(isinstance(row.get(key, ""), str) for key in ("status", "choice", "comment"))
+            for row in items.values()
+        ):
+            self._send_json(400, {"ok": False, "error": "expected coedit-state/v1 with review items"})
+            return
+        try:
+            mount.write_state(payload)
+        except ValueError:
+            self._send_json(400, {"ok": False, "error": "unsupported JSON value in review state"})
+        except OSError as exc:
+            self._send_json(500, {"ok": False, "error": str(exc)})
+        else:
+            self._send_json(200, {"ok": True, "path": str(mount.state_path)})
+
+    def _send_review(self, mount: WorkspaceMount, payload: dict) -> None:
+        session_id = str(payload.get("session_id") or "").strip()
+        if not session_id:
+            self._send_json(400, {"ok": False, "error": "session_id is required"})
+            return
+        try:
+            _, meta = mount.render()
+            message = live_push.format_push_message(mount.directory, mount.state_path, meta, mount.read_state())
+            code, response = live_push.live_push_send(
+                session_id=session_id,
+                message=message,
+                title=f"co-edit: {meta['title']}",
+                harness=payload.get("harness") or None,
+            )
+        except (OSError, ValueError, KeyError, TypeError, BadZipFile, ParseError) as exc:
+            self._send_json(500, {"ok": False, "error": str(exc)})
+        else:
+            self._send_json(code, response)
+
+    def do_POST(self) -> None:
+        if not self._local_request():
+            return
+        mount, route = self._workspace_route(self.path.partition("?")[0])
+        if mount is None or route not in ("api/state", "api/live-push/send"):
+            self.send_error(404)
+            return
+        payload = self._read_payload()
+        if payload is not None:
+            if route == "api/state":
+                self._save_state(mount, payload)
+            else:
+                self._send_review(mount, payload)

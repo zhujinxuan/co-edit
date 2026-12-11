@@ -11,6 +11,7 @@ from hashlib import sha256
 from html import escape
 from pathlib import Path, PurePosixPath
 from posixpath import normpath
+from tempfile import NamedTemporaryFile
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
@@ -68,6 +69,24 @@ def _indexed(elements: list[ET.Element], indices: list[int], where: str):
             raise ValueError(f"{where} repeats index {index}")
         seen.add(index)
         yield index, node
+
+
+def _publish_image(path: Path, raw: bytes) -> None:
+    # A second renderer or an asset request must never see a partially written image.
+    tmp = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, prefix=".docx-", suffix=".tmp", delete=False) as stream:
+            tmp = Path(stream.name)
+            stream.write(raw)
+        try:
+            tmp.replace(path)
+        except PermissionError:
+            # On Windows an asset reader can hold open an identical file published by another renderer.
+            if not path.is_file():
+                raise
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 class WordSource:
@@ -130,7 +149,7 @@ class WordSource:
             filename = f"docx-{sha256(raw).hexdigest()}{ext}"
             out_path = self.assets_dir / filename
             if not out_path.exists():
-                out_path.write_bytes(raw)
+                _publish_image(out_path, raw)
             src = f"{self.assets_url_prefix}/{filename}"
         else:
             return None
