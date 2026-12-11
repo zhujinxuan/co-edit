@@ -109,8 +109,21 @@ class WordSource:
             body = ET.fromstring(zf.read("word/document.xml")).find(W + "body")
             if body is None:
                 raise ValueError(f"{docx_path} has no Word document body")
-            self.paragraphs = body.findall(W + "p")
-            self.tables = body.findall(W + "tbl")
+            self.paragraphs: list[ET.Element] = []
+            self.tables: list[ET.Element] = []
+            self._body: list[tuple[str, int, ET.Element]] = []
+            self._positions: dict[tuple[str, int], int] = {}
+            for node in body:
+                if node.tag == W + "p":
+                    kind, elements = "p", self.paragraphs
+                elif node.tag == W + "tbl":
+                    kind, elements = "tbl", self.tables
+                else:
+                    continue
+                elements.append(node)
+                index = len(elements)
+                self._body.append((kind, index, node))
+                self._positions[kind, index] = len(self._body)
             self.images: dict[str, str] = {}
             self._media_bytes: dict[str, bytes] = {}
             try:
@@ -128,6 +141,36 @@ class WordSource:
                     self._media_bytes[member] = zf.read(member)
                 except KeyError:
                     continue
+
+    @property
+    def body_size(self) -> int:
+        return len(self._body)
+
+    def anchor_positions(self, anchor: dict) -> list[int]:
+        """Translate a hunk anchor to one-based positions in mixed body order."""
+        if "p" in anchor:
+            return [self._positions["p", index] for index in anchor["p"]]
+        return [self._positions["tbl", anchor["tbl"]]]
+
+    def context_window(self, direction: str, anchor_index: int, count: int) -> tuple[list[dict], bool]:
+        """Render up to count neighbors in document order, excluding the cursor."""
+        if not 1 <= anchor_index <= self.body_size:
+            raise IndexError(f"anchor_index must be between 1 and {self.body_size}")
+        if direction == "before":
+            start, stop = max(1, anchor_index - count), anchor_index
+            has_more = start > 1
+        else:
+            start, stop = anchor_index + 1, min(self.body_size + 1, anchor_index + count + 1)
+            has_more = stop <= self.body_size
+        result = []
+        for position in range(start, stop):
+            kind, index, node = self._body[position - 1]
+            html = (
+                f"<p>{self.paragraph_html(node)}</p>"
+                if kind == "p" else self.render_table(node, index, {}, f"context[{position}]")
+            )
+            result.append({"body_index": position, "anchor": f"/body/{kind}[{index}]", "html": html})
+        return result, has_more
 
     def _image_src(self, member: str) -> str | None:
         if member in self._extracted:

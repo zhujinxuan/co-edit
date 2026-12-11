@@ -14,14 +14,22 @@ from shutil import copyfileobj
 from threading import Event, Lock
 from time import monotonic
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
 
 from . import live_push
 from .assets import normalize_asset_mounts, resolve_asset_reference
 from .ui_template import render_launcher
-from .workspace import atomic_write_json, load_workspace, manifest_path, read_json, read_manifest, workspace_groups
+from .workspace import (
+    atomic_write_json,
+    load_context,
+    load_workspace,
+    manifest_path,
+    read_json,
+    read_manifest,
+    workspace_groups,
+)
 
 _WORKSPACE_NAME = re.compile(r"[a-zA-Z0-9_-]+")
 _STATE_SCHEMA = "coedit-state/v1"
@@ -247,6 +255,33 @@ class WorkspaceRequestHandler(BaseHTTPRequestHandler):
             self.end_headers()
             copyfileobj(stream, self.wfile)
 
+    def _send_context(self, mount: WorkspaceMount) -> None:
+        try:
+            query = parse_qs(self.path.partition("?")[2], keep_blank_values=True, max_num_fields=8)
+            if any(len(values) != 1 for values in query.values()):
+                raise ValueError("context parameters must appear once")
+            direction = query.get("direction", [""])[0]
+            if direction not in ("before", "after"):
+                raise ValueError("direction must be before or after")
+            anchor_index = int(query.get("anchor_index", [""])[0])
+            count = int(query.get("count", ["3"])[0])
+            if anchor_index < 1 or not 1 <= count <= 20:
+                raise ValueError("anchor_index must be positive and count must be between 1 and 20")
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        try:
+            context = load_context(
+                mount.directory, assets_dir=mount.assets_dir, url_prefix=mount.url_prefix,
+                direction=direction, anchor_index=anchor_index, count=count,
+            )
+        except IndexError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+        except (OSError, ValueError, KeyError, TypeError, BadZipFile, ParseError) as exc:
+            self._send_json(500, {"ok": False, "error": str(exc)})
+        else:
+            self._send_json(200, context)
+
     def _events(self, mount: WorkspaceMount) -> None:
         fingerprint = mount.revision_files()
         try:
@@ -296,6 +331,8 @@ class WorkspaceRequestHandler(BaseHTTPRequestHandler):
                 self._send_html(html)
         elif route.startswith(("assets/", "mounts/")):
             self._send_asset(mount, route)
+        elif route == "api/context":
+            self._send_context(mount)
         elif route == "api/state":
             try:
                 state = mount.read_state()

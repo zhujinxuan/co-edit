@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from base64 import b64encode
+from collections.abc import Callable
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
@@ -13,7 +14,7 @@ from urllib.parse import quote
 
 from .assets import normalize_asset_mounts, resolve_asset_reference, static_asset_url
 from .docx_source import WordSource
-from .ui_template import ProposalFigure, _paragraphs_html, render_page, sanitize_source_html
+from .ui_template import ProposalFigure, _paragraphs_html, render_page, render_proposal_body, sanitize_source_html
 
 _FIGURE_MIMES = {
     ".gif": "image/gif",
@@ -128,28 +129,16 @@ def workspace_groups(workspace_dir: Path, manifest: dict[str, Any]) -> list[dict
     ]
 
 
-def load_workspace(
-    workspace_dir: Path,
+def _proposal_reader(
     *,
-    assets_dir: Path | None,
-    assets_url_prefix: str = "assets",
-    mounts_url_prefix: str = "/mounts",
-    output_dir: Path | None = None,
-    inline_assets: bool = False,
-    server_mode: bool = False,
-    default_session_id: str = "",
-    workspace_name: str | None = None,
-    url_prefix: str = "",
-) -> tuple[str, dict]:
-    """Load coedit.json (or legacy review.json) and render full HTML + metadata."""
-    manifest = read_manifest(workspace_dir)
-
-    workspace_id = workspace_name or str(manifest.get("workspace_id") or workspace_dir.name)
-    title = str(manifest.get("title") or workspace_id)
-    intro = str(manifest.get("intro") or "")
-    asset_mounts = normalize_asset_mounts(workspace_dir, manifest.get("asset_mounts"))
-    local_assets_dir = assets_dir if assets_dir is not None else workspace_dir / "assets"
-    static_dir = output_dir if output_dir is not None else workspace_dir
+    local_assets_dir: Path,
+    asset_mounts: dict[str, Path],
+    assets_url_prefix: str,
+    mounts_url_prefix: str,
+    static_dir: Path,
+    inline_assets: bool,
+    server_mode: bool,
+) -> Callable[[dict, str], dict[str, list[str | ProposalFigure]]]:
 
     def proposal_blocks(value: object, where: str) -> list[str | ProposalFigure]:
         if isinstance(value, str):
@@ -188,16 +177,67 @@ def load_workspace(
             blocks.append(ProposalFigure(src=url, alt=alt, caption=caption))
         return blocks
 
-    baseline_raw = manifest.get("baseline_docx") or ""
+    def proposals_for(row: dict, where: str) -> dict[str, list[str | ProposalFigure]]:
+        if isinstance(row.get("proposals"), dict):
+            return {k: proposal_blocks(v, f"{where}.proposals[{k!r}]") for k, v in row["proposals"].items()}
+        if "proposal" in row:
+            return {"proposal": proposal_blocks(row["proposal"], f"{where}.proposal")}
+        return {}
+
+    return proposals_for
+
+
+def _baseline_path(workspace_dir: Path, manifest: dict) -> Path | None:
+    baseline = manifest.get("baseline_docx")
+    if not baseline:
+        return None
+    docx_path = Path(baseline)
+    if not docx_path.is_absolute():
+        docx_path = (workspace_dir / docx_path).resolve()
+    if not docx_path.is_file():
+        raise FileNotFoundError(f"baseline_docx not found: {docx_path}")
+    return docx_path
+
+
+def _read_group(workspace_dir: Path, group: dict) -> tuple[list[dict], bytes]:
+    if "hunks" in group:
+        return group["hunks"], b""
+    raw = (workspace_dir / group["file"]).read_bytes()
+    return json.loads(raw.decode("utf-8-sig")), raw
+
+
+def load_workspace(
+    workspace_dir: Path,
+    *,
+    assets_dir: Path | None,
+    assets_url_prefix: str = "assets",
+    mounts_url_prefix: str = "/mounts",
+    output_dir: Path | None = None,
+    inline_assets: bool = False,
+    server_mode: bool = False,
+    default_session_id: str = "",
+    workspace_name: str | None = None,
+    url_prefix: str = "",
+) -> tuple[str, dict]:
+    """Load coedit.json (or legacy review.json) and render full HTML + metadata."""
+    manifest = read_manifest(workspace_dir)
+    workspace_id = workspace_name or str(manifest.get("workspace_id") or workspace_dir.name)
+    title = str(manifest.get("title") or workspace_id)
+    intro = str(manifest.get("intro") or "")
+    asset_mounts = normalize_asset_mounts(workspace_dir, manifest.get("asset_mounts"))
+    local_assets_dir = assets_dir if assets_dir is not None else workspace_dir / "assets"
+    static_dir = output_dir if output_dir is not None else workspace_dir
+    proposals_for = _proposal_reader(
+        local_assets_dir=local_assets_dir, asset_mounts=asset_mounts, assets_url_prefix=assets_url_prefix,
+        mounts_url_prefix=mounts_url_prefix, static_dir=static_dir, inline_assets=inline_assets,
+        server_mode=server_mode,
+    )
+
+    docx_path = _baseline_path(workspace_dir, manifest)
     source_name = ""
     source_sha = ""
     word_source: WordSource | None = None
-    if baseline_raw:
-        docx_path = Path(baseline_raw)
-        if not docx_path.is_absolute():
-            docx_path = (workspace_dir / docx_path).resolve()
-        if not docx_path.is_file():
-            raise FileNotFoundError(f"baseline_docx not found: {docx_path}")
+    if docx_path is not None:
         source_name = docx_path.name
         source_sha = _sha256_file(docx_path)
         word_source = WordSource(
@@ -218,13 +258,8 @@ def load_workspace(
     for g in workspace_groups(workspace_dir, manifest):
         gid = str(g["id"])
         gtitle = str(g.get("title") or gid)
-        if "hunks" in g:
-            rows = g["hunks"]
-        else:
-            hfile = workspace_dir / g["file"]
-            raw_bytes = hfile.read_bytes()
-            rev_hasher.update(raw_bytes)
-            rows = json.loads(raw_bytes.decode("utf-8-sig"))
+        rows, raw_bytes = _read_group(workspace_dir, g)
+        rev_hasher.update(raw_bytes)
 
         hunks_out: list[dict] = []
         for idx, row in enumerate(rows):
@@ -236,11 +271,16 @@ def load_workspace(
 
             # Build source HTML from DOCX anchors and/or inline source text
             source_parts: list[str] = []
+            context_bounds = None
             if row.get("anchors"):
                 if word_source is None:
                     raise ValueError(f"{where} declares 'anchors' but baseline_docx is not configured")
+                positions = []
                 for j, anchor in enumerate(row["anchors"]):
                     source_parts.append(word_source.render_anchor(anchor, f"{where}.anchors[{j}]"))
+                    positions.extend(word_source.anchor_positions(anchor))
+                if positions:
+                    context_bounds = (min(positions), max(positions), word_source.body_size)
             if row.get("source"):
                 src_val = row["source"]
                 if isinstance(src_val, list):
@@ -251,15 +291,9 @@ def load_workspace(
                 source_parts.append(sanitize_source_html(str(row["source_html"])))
             source_html = "".join(source_parts) or '<p class="review-meta">（无原文内容）</p>'
 
-            # Normalize proposals: dict (multi-scheme) or list (single proposal)
-            proposals: dict[str, list[str | ProposalFigure]] = {}
+            proposals = proposals_for(row, where)
             if isinstance(row.get("proposals"), dict):
-                for k, v in row["proposals"].items():
-                    if k not in all_proposal_keys:
-                        all_proposal_keys.append(k)
-                    proposals[k] = proposal_blocks(v, f"{where}.proposals[{k!r}]")
-            elif "proposal" in row:
-                proposals["proposal"] = proposal_blocks(row["proposal"], f"{where}.proposal")
+                all_proposal_keys.extend(k for k in proposals if k not in all_proposal_keys)
 
             anchor_metadata = {key: row[key] for key in ("para_id", "anchor_meta") if key in row}
             if anchor_metadata:
@@ -271,6 +305,7 @@ def load_workspace(
                 "source_html": source_html,
                 "notes": notes,
                 "proposals": proposals,
+                "context_bounds": context_bounds,
                 **anchor_metadata,
             })
         loaded_groups.append({"id": gid, "title": gtitle, "hunks": hunks_out})
@@ -314,3 +349,42 @@ def load_workspace(
         "hunk_anchor_metadata": hunk_anchor_metadata,
     }
     return html, meta
+
+
+def load_context(
+    workspace_dir: Path, *, assets_dir: Path, url_prefix: str, direction: str, anchor_index: int, count: int,
+) -> dict:
+    """Load a window of original body elements and any same-workspace revision previews."""
+    manifest = read_manifest(workspace_dir)
+    docx_path = _baseline_path(workspace_dir, manifest)
+    if docx_path is None:
+        return {"elements": [], "has_more": False}
+    assets_url_prefix = f"{url_prefix}/assets"
+    source = WordSource(docx_path, assets_dir=assets_dir, assets_url_prefix=assets_url_prefix)
+    elements, has_more = source.context_window(direction, anchor_index, count)
+    if elements:
+        revisions: dict[int, list[dict]] = {element["body_index"]: [] for element in elements}
+        proposals_for = _proposal_reader(
+            local_assets_dir=assets_dir,
+            asset_mounts=normalize_asset_mounts(workspace_dir, manifest.get("asset_mounts")),
+            assets_url_prefix=assets_url_prefix, mounts_url_prefix=f"{url_prefix}/mounts",
+            static_dir=workspace_dir, inline_assets=False, server_mode=True,
+        )
+        for group in workspace_groups(workspace_dir, manifest):
+            rows, _ = _read_group(workspace_dir, group)
+            for index, row in enumerate(rows):
+                matched = {
+                    position for anchor in row.get("anchors") or []
+                    for position in source.anchor_positions(anchor) if position in revisions
+                }
+                if matched:
+                    proposals = proposals_for(row, f"{group['id']}[{index}]")
+                    revision = {
+                        "hunk_id": str(row["id"]),
+                        "proposals": {key: render_proposal_body(blocks) for key, blocks in proposals.items() if blocks},
+                    }
+                    for position in matched:
+                        revisions[position].append(revision)
+        for element in elements:
+            element["revisions"] = revisions[element["body_index"]]
+    return {"elements": elements, "has_more": has_more}

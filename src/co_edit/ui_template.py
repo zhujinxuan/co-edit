@@ -19,6 +19,7 @@ STYLE = r"""
   --muted: #4b5f71;
   --accent: #164e72;
   --accent-soft: #eaf3f8;
+  --control-bg: #f4f7fa;
   --source-head: #eaf0f4;
   --notes-head: #fff4df;
   --proposal-head: #e3f0ea;
@@ -126,7 +127,7 @@ button.primary { background: var(--accent); color: #fff; border-color: var(--acc
 }
 .launcher .enter-review:hover { filter: brightness(.96); }
 button.push-btn { background: #166534; color: #fff; border-color: #166534; }
-button.filter-pill { background: #f4f7fa; border-color: var(--border); color: var(--muted); font-weight: 500; }
+button.filter-pill { background: var(--control-bg); border-color: var(--border); color: var(--muted); font-weight: 500; }
 button.filter-pill.active { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 650; }
 select, input[type="text"] {
   border: 1px solid #8aa0b0;
@@ -169,6 +170,7 @@ select, input[type="text"] {
   border: 1px solid var(--border);
   border-radius: .48rem;
   background: var(--card);
+  scroll-margin-top: 3.5rem;
 }
 .review-section.hidden { display: none; }
 .hunk-header {
@@ -216,12 +218,13 @@ select, input[type="text"] {
   font-weight: 700;
   background: var(--source-head);
   border-bottom: 1px solid #dce4ea;
+  border-radius: .28rem .28rem 0 0;
 }
 .panel[data-col-role="notes"] .panel-heading { background: var(--notes-head); }
 .panel[data-col-role="proposal"] .panel-heading { background: var(--proposal-head); }
-.panel[data-col-role="proposal"][data-variant-idx="1"] .panel-heading { background: var(--proposal-alt-1); }
-.panel[data-col-role="proposal"][data-variant-idx="2"] .panel-heading { background: var(--proposal-alt-2); }
-.panel[data-col-role="proposal"][data-variant-idx="3"] .panel-heading { background: var(--proposal-alt-3); }
+.panel[data-variant-idx="1"] .panel-heading, .col-toggle.on[data-variant-idx="1"] { background: var(--proposal-alt-1); }
+.panel[data-variant-idx="2"] .panel-heading, .col-toggle.on[data-variant-idx="2"] { background: var(--proposal-alt-2); }
+.panel[data-variant-idx="3"] .panel-heading, .col-toggle.on[data-variant-idx="3"] { background: var(--proposal-alt-3); }
 .panel[data-col-role="comment"] .panel-heading { background: var(--comment-head); }
 .panel.is-chosen {
   border-color: #166534;
@@ -250,9 +253,9 @@ select, input[type="text"] {
 }
 .proposal-figure img { display: block; max-width: 100%; height: auto; }
 .proposal-figure figcaption { margin-top: .25rem; color: #4b5f71; font-size: .82rem; }
-.panel[data-col-role="proposal"] :is(del, ins) { padding: .05rem .22rem; border-radius: .2rem; }
-.panel[data-col-role="proposal"] del { background: #fee2e2; color: #991b1b; }
-.panel[data-col-role="proposal"] ins {
+[data-col-role="proposal"] :is(del, ins) { padding: .05rem .22rem; border-radius: .2rem; }
+[data-col-role="proposal"] del { background: #fee2e2; color: #991b1b; }
+[data-col-role="proposal"] ins {
   background: #dcfce7;
   color: #166534;
   text-decoration: none;
@@ -382,20 +385,20 @@ textarea {
   padding: .28rem .58rem;
   border-radius: 999px;
   border: 1px solid #9ab0c0;
-  background: #f4f7fa;
+  background: var(--control-bg);
   color: var(--muted);
   font-size: .84rem;
   font-weight: 600;
   cursor: pointer;
 }
 .col-toggle.on {
-  background: #e3f0ea;
+  background: var(--proposal-head);
   border-color: #166534;
   color: #14532d;
 }
-.col-toggle[data-role="source"].on { background: #eaf0f4; border-color: #334e68; color: #192733; }
-.col-toggle[data-role="notes"].on { background: #fff4df; border-color: #aa6c25; color: #7c4a12; }
-.col-toggle[data-role="comment"].on { background: #fff0d5; border-color: #b45309; color: #78350f; }
+.col-toggle[data-role="source"].on { background: var(--source-head); border-color: #334e68; color: var(--text); }
+.col-toggle[data-role="notes"].on { background: var(--notes-head); border-color: #aa6c25; color: #7c4a12; }
+.col-toggle[data-role="comment"].on { background: var(--comment-head); border-color: #b45309; color: #78350f; }
 .col-dot {
   width: .55rem;
   height: .55rem;
@@ -417,8 +420,51 @@ textarea {
   font-weight: 600;
 }
 
+.context-mode { font-size: .82rem; gap: .25rem; }
+.context-mode .filter-pill { padding: .18rem .55rem; border-radius: 999px; }
+.context-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .25rem .6rem;
+  margin-top: .55rem;
+  padding: .28rem .55rem;
+  background: var(--control-bg);
+  border: 1px dashed var(--border);
+  border-radius: .3rem;
+  color: var(--muted);
+  font-size: .82rem;
+}
+.context-bar button {
+  padding: 0 .25rem;
+  border-color: transparent;
+  background: transparent;
+  color: var(--accent);
+}
+.context-bar button:hover:not(:disabled) { text-decoration: underline; }
+.context-bar button:disabled { color: var(--muted); opacity: 1; font-weight: 500; }
+.context-row { margin-top: .35rem; align-items: stretch; }
+.context-row:not(:has(.context-entry:not(.col-hidden))), .context-slot.col-hidden { display: none; }
+.context-entry {
+  min-width: 0;
+  padding: .4rem .6rem;
+  background: #f7f9fb;
+  color: var(--muted);
+  border-inline-start: 2px dashed #b6c6d2;
+  border-radius: .28rem;
+  font-size: .92rem;
+}
+.context-entry p { white-space: pre-wrap; }
+.context-source-linked { background: #fff4e6; border-inline-start: 3px solid #d97706; color: var(--text); }
+.context-proposal-linked { background: #ecfdf5; border-inline-start: 3px solid #059669; color: var(--text); }
+.context-entry header { display: flex; flex-wrap: wrap; gap: .25rem .4rem; align-items: center; margin-bottom: .2rem; }
+.context-entry .source-location { margin: 0; }
+.context-entry .badge { background: #fef3c7; color: #92400e; }
+.context-preview + .context-preview { margin-top: .4rem; }
+
 @media screen and (max-width: 58rem) {
   .lane-grid { grid-template-columns: minmax(0, 1fr) !important; }
+  .context-slot:empty { display: none; }
   .pair { grid-template-columns: minmax(0, 1fr); }
 }
 @media print {
@@ -475,7 +521,7 @@ APP_SCRIPT = r"""
       : "minmax(0, 1fr)";
     document.documentElement.style.setProperty("--lane-template", template);
 
-    document.querySelectorAll(".panel[data-col-id]").forEach(panel => {
+    document.querySelectorAll(".panel[data-col-id], .context-slot[data-col-id]").forEach(panel => {
       panel.classList.toggle("col-hidden", !visibleCols.has(panel.dataset.colId));
     });
     document.querySelectorAll(".col-toggle[data-col-id]").forEach(btn => {
@@ -670,6 +716,164 @@ APP_SCRIPT = r"""
     });
   });
 
+  function initContext() {
+    const modeButtons = document.querySelectorAll("[data-context-mode]");
+    if (!modeButtons.length) return;
+    const prefKey = workspaceStorageKey("context-mode");
+    let mode = "simple";
+    try { if (localStorage.getItem(prefKey) === "linked") mode = "linked"; } catch {}
+    const refreshers = [];
+    const updateModeButtons = () => {
+      for (const button of modeButtons) {
+        const active = button.dataset.contextMode === mode;
+        button.classList.toggle("active", active);
+        button.setAttribute("aria-pressed", String(active));
+      }
+    };
+    updateModeButtons();
+
+    function jumpBadge(revision) {
+      const link = document.createElement("a");
+      const id = `hunk-${revision.hunk_id}`;
+      link.className = "badge";
+      link.textContent = `关联修订: ${revision.hunk_id} ↗`;
+      link.href = `#${encodeURIComponent(id)}`;
+      link.addEventListener("click", event => {
+        if (event.ctrlKey || event.shiftKey || event.metaKey || event.altKey) return;
+        const target = document.getElementById(id);
+        if (!target) return;
+        event.preventDefault();
+        if (target.classList.contains("hidden")) {
+          document.querySelector('[data-group-filter="ALL"]').click();
+          document.querySelector('[data-state-filter="ALL"]').click();
+        }
+        history.pushState(null, "", link.hash);
+        target.focus({preventScroll: true});
+        const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+        target.scrollIntoView({behavior: reduced ? "auto" : "smooth"});
+      });
+      return link;
+    }
+
+    function renderEntry(entry) {
+      const row = document.createElement("div");
+      row.className = "lane-grid context-row";
+      const revisions = mode === "linked" ? entry.revisions : [];
+      for (const col of columns) {
+        const cell = document.createElement("div");
+        cell.className = "context-slot";
+        cell.dataset.colId = col.id;
+        cell.dataset.colRole = col.role;
+        cell.classList.toggle("col-hidden", !visibleCols.has(col.id));
+        if (col.role === "source") {
+          cell.classList.add("context-entry");
+          cell.classList.toggle("context-source-linked", Boolean(revisions.length));
+          const heading = document.createElement("header");
+          const location = document.createElement("code");
+          location.className = "source-location";
+          location.textContent = entry.anchor;
+          heading.append(location, ...revisions.map(jumpBadge));
+          const original = document.createElement("div");
+          original.innerHTML = entry.html;
+          cell.append(heading, original);
+        } else if (col.role === "proposal" && revisions.length) {
+          cell.classList.add("context-entry", "context-proposal-linked");
+          for (const revision of revisions) {
+            const preview = document.createElement("div");
+            preview.className = "context-preview";
+            const heading = document.createElement("header");
+            heading.append(jumpBadge(revision));
+            const body = document.createElement("div");
+            if (Object.hasOwn(revision.proposals, col.id)) {
+              body.innerHTML = revision.proposals[col.id];
+            } else {
+              body.className = "review-meta";
+              body.textContent = "（该方案未修改此段）";
+            }
+            preview.append(heading, body);
+            cell.append(preview);
+          }
+        }
+        row.append(cell);
+      }
+      return row;
+    }
+
+    for (const expand of document.querySelectorAll("button[data-context-direction]")) {
+      const bar = expand.closest(".context-bar");
+      const output = document.getElementById(expand.getAttribute("aria-controls"));
+      const collapse = bar.querySelector(".context-collapse");
+      const status = bar.querySelector(".context-status");
+      const direction = expand.dataset.contextDirection;
+      const before = direction === "before";
+      const initial = Number(expand.dataset.anchorIndex);
+      const bodySize = Number(expand.dataset.bodySize);
+      const available = () => before ? cursor - 1 : bodySize - cursor;
+      let cursor = initial;
+      let hasMore = available() > 0;
+      let entries = [];
+      const display = () => {
+        expand.disabled = !hasMore;
+        expand.textContent = hasMore
+          ? `${before ? "▲ 向上" : "▼ 向下"}展开 ${Math.min(3, available())} 段`
+          : before ? "已到文首" : "已到文末";
+        expand.setAttribute("aria-expanded", String(Boolean(entries.length)));
+        collapse.hidden = !entries.length;
+        status.textContent = entries.length ? `已展开${before ? "上方" : "下方"} ${entries.length} 段` : "";
+      };
+      refreshers.push(() => output.replaceChildren(...entries.map(renderEntry)));
+
+      expand.addEventListener("click", async () => {
+        expand.disabled = true;
+        collapse.disabled = true;
+        status.textContent = "正在加载原文…";
+        try {
+          const query = new URLSearchParams({direction, anchor_index: String(cursor), count: "3"});
+          const response = await fetch(`${apiUrl("context")}?${query}`);
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const page = await response.json();
+          const elements = page.elements;
+          if (elements.length) {
+            const rendered = elements.map(renderEntry);
+            if (before) {
+              cursor = elements[0].body_index;
+              entries.unshift(...elements);
+              output.prepend(...rendered);
+            } else {
+              cursor = elements[elements.length - 1].body_index;
+              entries.push(...elements);
+              output.append(...rendered);
+            }
+          }
+          hasMore = page.has_more;
+          display();
+        } catch {
+          display();
+          status.textContent += " 原文上下文加载失败，请重试。";
+        } finally {
+          collapse.disabled = false;
+        }
+      });
+      collapse.addEventListener("click", () => {
+        entries = [];
+        cursor = initial;
+        hasMore = available() > 0;
+        output.replaceChildren();
+        display();
+        expand.focus();
+      });
+    }
+
+    for (const button of modeButtons) {
+      button.addEventListener("click", () => {
+        mode = button.dataset.contextMode;
+        try { localStorage.setItem(prefKey, mode); } catch {}
+        updateModeButtons();
+        refreshers.forEach(refresh => refresh());
+      });
+    }
+  }
+
   // Export / Import JSON
   exportBtn.addEventListener("click", () => {
     const payload = readUiState();
@@ -813,6 +1017,7 @@ APP_SCRIPT = r"""
   }
 
   applyColumnVisibility();
+  if (serverMode) initContext();
   initBackend();
 })();
 """
@@ -949,6 +1154,25 @@ def render_launcher(entries: list[tuple[str, str, str]]) -> str:
 </html>"""
 
 
+def _context_controls(card_id: str, direction: str, anchor_index: int, body_size: int) -> str:
+    before = direction == "before"
+    available = anchor_index - 1 if before else body_size - anchor_index
+    action = (
+        f'{"▲ 向上" if before else "▼ 向下"}展开 {min(3, available)} 段'
+        if available else ("已到文首" if before else "已到文末")
+    )
+    window_id = f"{card_id}-context-{direction}"
+    disabled = "" if available else " disabled"
+    return (
+        '<div class="context-bar">'
+        f'<button type="button" data-context-direction="{direction}" data-anchor-index="{anchor_index}"'
+        f' data-body-size="{body_size}" aria-controls="{window_id}" aria-expanded="false"{disabled}>{action}</button>'
+        '<span class="context-status" role="status"></span>'
+        f'<button type="button" class="context-collapse" aria-controls="{window_id}" hidden>收起</button>'
+        f'</div><div id="{window_id}"></div>'
+    )
+
+
 def render_page(
     *,
     workspace_id: str,
@@ -966,6 +1190,7 @@ def render_page(
     url_prefix: str = "",
 ) -> str:
     proposal_cols = [c for c in columns if c["role"] == "proposal"]
+    proposal_variants = {col["id"]: index % 4 for index, col in enumerate(proposal_cols)}
     multi_scheme = len(proposal_cols) > 1
 
     # Group nav + filter pills
@@ -987,13 +1212,13 @@ def render_page(
 
     # Render groups and hunk cards
     group_sections: list[str] = []
+    expandable_context = False
     for g in groups:
         cards_html: list[str] = []
         for h in g["hunks"]:
             hid = escape(h["id"])
             card_id = f"hunk-{hid}"
             panels_html: list[str] = []
-            variant_idx = 0
             for col in columns:
                 cid = escape(col["id"])
                 role = col["role"]
@@ -1021,11 +1246,11 @@ def render_page(
                     prop_lines = h["proposals"].get(col["id"], [])
                     body = render_proposal_body(prop_lines)
                     panels_html.append(
-                        f'<div class="panel" data-col-id="{cid}" data-col-role="proposal" data-variant-idx="{variant_idx % 4}">'
+                        f'<div class="panel" data-col-id="{cid}" data-col-role="proposal"'
+                        f' data-variant-idx="{proposal_variants[col["id"]]}">'
                         f'<h4 class="panel-heading"><span>{label}</span><span class="chosen-pill">已选定</span></h4>'
                         f'<div class="panel-content">{body}</div></div>'
                     )
-                    variant_idx += 1
                 elif role == "comment":
                     choice_control = ""
                     if multi_scheme:
@@ -1057,13 +1282,23 @@ def render_page(
                     )
 
             status_badge = f'<span class="badge">{escape(h["status"])}</span>' if h.get("status") else ""
+            before_controls = after_controls = ""
+            if bounds := h.get("context_bounds"):
+                if server_mode:
+                    first, last, body_size = bounds
+                    before_controls = _context_controls(card_id, "before", first, body_size)
+                    after_controls = _context_controls(card_id, "after", last, body_size)
+                    expandable_context = True
+                else:
+                    after_controls = '<p class="context-bar">离线页面不包含可展开的原文上下文；请通过本地审阅服务查看。</p>'
             cards_html.append(
-                f'<article class="review-section" id="{card_id}" data-hunk-id="{hid}" data-group="{escape(g["id"])}">'
+                f'<article class="review-section" id="{card_id}" tabindex="-1"'
+                f' data-hunk-id="{hid}" data-group="{escape(g["id"])}">'
                 '<div class="hunk-header">'
                 f'<h3>{escape(h["title"])}</h3>'
                 f'<div class="hunk-badges">{status_badge}<span class="badge js-decision-badge">待审阅</span></div>'
                 '</div>'
-                f'<div class="lane-grid">{"".join(panels_html)}</div>'
+                f'{before_controls}<div class="lane-grid">{"".join(panels_html)}</div>{after_controls}'
                 '</article>'
             )
         group_sections.append(
@@ -1071,6 +1306,17 @@ def render_page(
             f'<h2>{escape(g["title"])}</h2>'
             f'{"".join(cards_html)}'
             '</section>'
+        )
+
+    context_mode = ""
+    if expandable_context:
+        context_mode = (
+            '<div class="toolbar-row context-mode" role="group" aria-label="展开视图">'
+            '<span>展开视图：</span>'
+            '<button type="button" class="filter-pill active" data-context-mode="simple"'
+            ' aria-pressed="true">简洁上下文</button>'
+            '<button type="button" class="filter-pill" data-context-mode="linked"'
+            ' aria-pressed="false">修订联动高亮</button></div>'
         )
 
     history_html = ""
@@ -1096,8 +1342,10 @@ def render_page(
     # Floating dock column toggles
     dock_toggles = []
     for col in columns:
+        variant = f' data-variant-idx="{proposal_variants[col["id"]]}"' if col["role"] == "proposal" else ""
         dock_toggles.append(
-            f'<button type="button" class="col-toggle" data-col-id="{escape(col["id"])}" data-role="{escape(col["role"])}">'
+            f'<button type="button" class="col-toggle" data-col-id="{escape(col["id"])}"'
+            f' data-role="{escape(col["role"])}"{variant}>'
             f'<span class="col-dot"></span><span>{escape(col["label"])}</span></button>'
         )
 
@@ -1162,6 +1410,7 @@ def render_page(
     <button type="button" class="filter-pill" data-state-filter="OPEN">仅未同意</button>
     <button type="button" class="filter-pill" data-state-filter="COMMENTED">已有批注/操作</button>
   </div>
+  {context_mode}
   <div class="toolbar-row">
     <button type="button" class="primary" id="export-json">导出批注 JSON</button>
     <button type="button" id="import-json">导入批注 JSON</button>

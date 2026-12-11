@@ -4,14 +4,14 @@
 
 **Blocked by:** 03: Multi-workspace named routing (`/w/<name>/`), testable server factory, isolated state & SSE
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] `GET /w/<name>/api/context` returns surrounding body paragraphs/tables before or after a given anchor index from `baseline_docx` (respecting start/end document boundaries and returning a clean empty/error response when no `baseline_docx` is configured).
-- [ ] Each returned context element is annotated with any overlapping hunk IDs in the same workspace and their corresponding proposal snippets per scheme.
-- [ ] Every `.docx`-backed hunk renders consistent, compact expand-up / expand-down (plus collapse) controls that fetch and reveal additional surrounding segments incrementally without reloading the page.
-- [ ] The UI provides a clear two-mode switch for expanded context: **Simple mode (`简洁展开`)** renders plain muted original context; **Revision-highlighted mode (`修订联动高亮`)** applies coordinated color highlights and hunk jump badges to modified surrounding paragraphs in the source column and renders matching highlighted revised text in the proposal column(s) (supporting both single-proposal and multi-scheme views).
-- [ ] Visual styling (typography, borders, badges, spacing, button hierarchy, column headers, and Floating Column Dock) is consistent across all column roles and expanded-context blocks.
-- [ ] Automated `unittest` tests verify `GET /w/<name>/api/context` boundary handling, non-DOCX fallback, overlapping-hunk revision annotations (single and multi-scheme), and presence of the expand controls and two-mode switch in rendered HTML.
+- [x] `GET /w/<name>/api/context` returns surrounding body paragraphs/tables before or after a given anchor index from `baseline_docx` (respecting start/end document boundaries and returning a clean empty/error response when no `baseline_docx` is configured).
+- [x] Each returned context element is annotated with any overlapping hunk IDs in the same workspace and their corresponding proposal snippets per scheme.
+- [x] Every `.docx`-backed hunk renders consistent, compact expand-up / expand-down (plus collapse) controls that fetch and reveal additional surrounding segments incrementally without reloading the page.
+- [x] The UI provides a clear two-mode switch for expanded context: **Simple mode (`简洁展开`)** renders plain muted original context; **Revision-highlighted mode (`修订联动高亮`)** applies coordinated color highlights and hunk jump badges to modified surrounding paragraphs in the source column and renders matching highlighted revised text in the proposal column(s) (supporting both single-proposal and multi-scheme views).
+- [x] Visual styling (typography, borders, badges, spacing, button hierarchy, column headers, and Floating Column Dock) is consistent across all column roles and expanded-context blocks.
+- [x] Automated `unittest` tests verify `GET /w/<name>/api/context` boundary handling, non-DOCX fallback, overlapping-hunk revision annotations (single and multi-scheme), and presence of the expand controls and two-mode switch in rendered HTML.
 
 **UI details (do not invent a new theme — stay strictly within the existing editorial light palette):**
 - **Base palette & spacing:** Canvas `#eff3f6`, cards `#ffffff` (`1px solid #c5d1da`, `0.48rem` radius), lane panels (`1px solid #ced7de`, `0.34rem` radius), primary text `#192733`, muted `#4b5f71`, primary accent `#164e72`, approved green `#166534`. Keep role-coded column headers (`source` `#eaf0f4`, `notes` `#fff4df`, `proposal` variants `#e3f0ea`/`#e4eef9`/`#efe8f8`/`#e3f3f1`, `comment` `#fff0d5`).
@@ -23,4 +23,10 @@
   - Expanded paragraphs anchored by another hunk in the workspace get a coordinated highlight pair:
     - **Source lane:** warm amber tint (`background: #fff4e6`, `border-inline-start: 3px solid #d97706`, `color: #192733`) with a clickable pill badge (`关联修订: <hunk_id> ↗`, `#fef3c7` bg / `#92400e` text) that smooth-scrolls to `#hunk-<hunk_id>`.
     - **Proposal lane(s):** matching companion context block at the corresponding top/bottom edge of each proposal lane with soft emerald tint (`background: #ecfdf5`, `border-inline-start: 3px solid #059669`, `color: #192733`) and the same `<hunk_id>` pill badge showing that hunk's revised text for that scheme (or muted `（该方案未修改此段）` if that scheme omits it).
+
+## Answer
+
+- The live endpoint pages through a one-based mixed paragraph/table sequence in document order. `anchor_index` is an exclusive cursor; `count` defaults to 3 (range 1–20). Each element carries its `/body/p[n]` or `/body/tbl[n]` anchor, escaped original HTML, and overlapping hunk IDs with rendered proposal previews by scheme. A row-subset anchor overlaps its enclosing table. A workspace without a baseline returns an empty page.
+- Live cards expand independently from the earliest and latest anchors. The toolbar remembers simple or linked mode per workspace; linked previews follow the same visible columns and proposal colors as the review and dock. Offline pages keep review and JSON import/export usable, with a notice that expansion requires the local server.
+- Evidence: `uv run python -m unittest -v tests.test_docx_context` passed six tests; scoped Ruff, mypy, and JavaScript syntax checks passed. An isolated Chromium run exercised repeated expansion to a boundary, both modes, an omitted scheme, a jump to a filtered hunk, independent collapse, mode persistence, and matching dock/lane tints.
 
