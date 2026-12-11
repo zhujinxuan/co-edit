@@ -162,6 +162,13 @@ select, input[type="text"] {
 }
 .hub-badge.online { background: #dcfce7; color: #166534; }
 .hub-badge.offline { background: #fee2e2; color: #991b1b; }
+#push-refresh {
+  padding: .1rem .4rem;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+#push-refresh:hover { background: var(--control-bg); color: var(--accent); }
 
 .review-group { margin-top: 1.6rem; }
 .review-section {
@@ -1011,14 +1018,15 @@ APP_SCRIPT = r"""
       return;
     }
 
+    const updateSessions = initLivePush();
     try {
       const es = new EventSource(apiUrl("events"));
       es.addEventListener("reload", () => {
         document.getElementById("reload-banner")?.classList.add("visible");
       });
+      es.addEventListener("sessions", event => updateSessions(JSON.parse(event.data)));
     } catch {}
 
-    initLivePush();
     const retry = document.getElementById("retry-state");
     async function loadDiskState() {
       retry.hidden = true;
@@ -1057,30 +1065,46 @@ APP_SCRIPT = r"""
     const refreshSessBtn = document.getElementById("push-refresh");
     const pushBtn = document.getElementById("push-send");
     const targetKey = workspaceStorageKey("live-push-target");
-    let target = { session_id: sessionManual.value.trim() };
+    const configuredId = sessionManual.defaultValue;
+    let target = { session_id: configuredId };
+    let sessionInputDirty = false;
     try {
       const previous = JSON.parse(localStorage.getItem(targetKey));
       if (typeof previous?.session_id === "string") {
         target = { session_id: previous.session_id, harness: previous.harness };
         sessionManual.value = target.session_id;
+        sessionInputDirty = !target.harness && target.session_id !== configuredId;
       }
     } catch {}
 
     function syncSelection() {
-      sessionSelect.value = target.harness ? JSON.stringify(target) : "";
-      if (sessionSelect.selectedIndex === -1) sessionSelect.selectedIndex = 0;
+      if (sessionInputDirty) {
+        sessionSelect.value = "";
+        return;
+      }
+      const options = Array.from(sessionSelect.options).slice(1);
+      const current = JSON.stringify(target);
+      const exact = options.find(opt => opt.value === current);
+      const configured = target.session_id === configuredId
+        ? options.find(opt => JSON.parse(opt.value).session_id === configuredId)
+        : null;
+      sessionSelect.value = (exact || configured)?.value || "";
+      if (sessionSelect.value) target = JSON.parse(sessionSelect.value);
     }
+    syncSelection();
 
     function rememberTarget(next) {
       target = next;
-      try { localStorage.setItem(targetKey, JSON.stringify(target)); } catch {}
       syncSelection();
+      try { localStorage.setItem(targetKey, JSON.stringify(target)); } catch {}
     }
 
     sessionManual.addEventListener("input", () => {
+      sessionInputDirty = true;
       rememberTarget({ session_id: sessionManual.value.trim() });
     });
     sessionSelect.addEventListener("change", () => {
+      sessionInputDirty = !sessionSelect.value;
       if (sessionSelect.value) {
         const selected = JSON.parse(sessionSelect.value);
         sessionManual.value = selected.session_id;
@@ -1090,33 +1114,42 @@ APP_SCRIPT = r"""
       }
     });
 
-    async function loadSessions() {
+    function updateSessions(data) {
+      const sessions = data.sessions;
+      if (data.hub_online && !data.warning && !data.error) {
+        hubBadge.textContent = `live-push 在线 (${sessions.length} 会话)`;
+        hubBadge.className = "hub-badge online";
+      } else {
+        hubBadge.textContent = data.warning || data.error || "live-push 离线";
+        hubBadge.className = "hub-badge offline";
+      }
+      function appendOption(value, label) {
+        sessionSelect.append(new Option(label, JSON.stringify(value)));
+      }
+      sessionSelect.length = 1;
+      if (configuredId && !sessions.some(s => s.session_id === configuredId)) {
+        appendOption({ session_id: configuredId },
+          `当前配置会话 (${configuredId.slice(0, 12)} · 待校验，推送时按需验证)`);
+      }
+      for (const s of sessions) {
+        const label = `[${s.harness}] ${s.title || s.session_id.slice(0, 12)} · 已验证在线`;
+        appendOption({ session_id: s.session_id, harness: s.harness }, s.cwd ? `${label} (${s.cwd})` : label);
+      }
+      // Session updates only touch the options, never the live manual input (even when focused).
+      syncSelection();
+    }
+
+    refreshSessBtn.addEventListener("click", async () => {
       try {
-        const res = await fetch(apiUrl("live-push/sessions"));
-        const data = await res.json();
-        if (data.hub_online && !data.warning && !data.error) {
-          hubBadge.textContent = `live-push 在线 (${data.sessions.length} 会话)`;
-          hubBadge.className = "hub-badge online";
-        } else {
-          hubBadge.textContent = data.warning || data.error || "live-push 离线";
-          hubBadge.className = "hub-badge offline";
-        }
-        sessionSelect.length = 1;
-        for (const s of data.sessions || []) {
-          const opt = document.createElement("option");
-          opt.value = JSON.stringify({ session_id: s.session_id, harness: s.harness });
-          const label = s.title ? `${s.harness} · ${s.title}` : `${s.harness} · ${s.session_id.slice(0, 12)}`;
-          opt.textContent = `${label} (${s.cwd || ""})`;
-          sessionSelect.append(opt);
-        }
-        syncSelection();
+        const res = await fetch(apiUrl("live-push/sessions?refresh=1"));
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        updateSessions(await res.json());
       } catch {
         hubBadge.textContent = "live-push 不可达";
         hubBadge.className = "hub-badge offline";
       }
-    }
+    });
 
-    refreshSessBtn?.addEventListener("click", loadSessions);
     pushBtn.addEventListener("click", async () => {
       if (!stateReady) return;
       const { session_id: sessionId, harness } = target;
@@ -1144,7 +1177,7 @@ APP_SCRIPT = r"""
       }
     });
 
-    loadSessions();
+    return updateSessions;
   }
 
   if (serverMode) refreshContextVisibility = initContext();
@@ -1369,6 +1402,31 @@ def _context_controls(card_id: str, direction: str, anchor_index: int, body_size
     )
 
 
+def _session_options(configured_id: str, sessions: list[dict[str, str]]) -> str:
+    options = []
+    selected = False
+
+    def add_option(target: dict[str, str], label: str) -> None:
+        nonlocal selected
+        match = not selected and target["session_id"] == configured_id
+        selected = selected or match
+        value = escape(json.dumps(target, ensure_ascii=False, separators=(",", ":")))
+        options.append(f'<option value="{value}"{" selected" if match else ""}>{escape(label)}</option>')
+
+    if configured_id and not any(row["session_id"] == configured_id for row in sessions):
+        add_option(
+            {"session_id": configured_id},
+            f"当前配置会话 ({configured_id[:12]} · 待校验，推送时按需验证)",
+        )
+    for row in sessions:
+        session_id, harness = row["session_id"], row["harness"]
+        label = f'[{harness}] {row.get("title") or session_id[:12]} · 已验证在线'
+        if cwd := row.get("cwd"):
+            label += f" ({cwd})"
+        add_option({"session_id": session_id, "harness": harness}, label)
+    return "".join(options)
+
+
 def render_page(
     *,
     workspace_id: str,
@@ -1385,6 +1443,7 @@ def render_page(
     server_mode: bool,
     context_count: int,
     default_session_id: str = "",
+    session_rows: list[dict[str, str]] | None = None,
     url_prefix: str = "",
 ) -> str:
     proposal_cols = [c for c in columns if c["role"] == "proposal"]
@@ -1556,9 +1615,10 @@ def render_page(
           <span id="hub-badge" class="hub-badge">检测 live-push…</span>
           <select id="push-session-select" aria-label="选择目标 Agent 会话">
             <option value="">选择活跃会话（或右侧粘贴 Session ID）</option>
+            {_session_options(default_session_id, session_rows or [])}
           </select>
           <input type="text" id="push-session-manual" value="{escape(default_session_id)}" placeholder="或粘贴 /live-push-id" size="26">
-          <button type="button" id="push-refresh">刷新会话</button>
+          <button type="button" id="push-refresh" title="立即刷新会话列表" aria-label="立即刷新会话列表">↻</button>
           <button type="button" class="push-btn" id="push-send" disabled>推送审阅意见给 Agent</button>
         </div>
         """

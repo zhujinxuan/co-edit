@@ -50,6 +50,11 @@ def manifest_workspace_slug(directory: Path, manifest: dict) -> str:
     return default_workspace_slug(directory)
 
 
+def configured_session_id(manifest: dict, default_session_id: str) -> str:
+    value = manifest.get("session_id")
+    return (value.strip() if isinstance(value, str) else "") or default_session_id.strip()
+
+
 def read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
@@ -317,6 +322,7 @@ def load_workspace(
     inline_assets: bool = False,
     server_mode: bool = False,
     default_session_id: str = "",
+    session_rows: list[dict[str, str]] | None = None,
     workspace_name: str | None = None,
     url_prefix: str = "",
 ) -> tuple[str, dict]:
@@ -432,7 +438,8 @@ def load_workspace(
         history=history,
         server_mode=server_mode,
         context_count=DEFAULT_CONTEXT_COUNT,
-        default_session_id=str(manifest.get("session_id") or default_session_id),
+        default_session_id=configured_session_id(manifest, default_session_id),
+        session_rows=session_rows,
         url_prefix=url_prefix,
     )
     meta = {
