@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import mimetypes
 import os
@@ -19,16 +20,11 @@ import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
-sys.stdout.reconfigure(encoding="utf-8")
-
-SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
-
-from docx_source import WordSource  # noqa: E402
-from ui_template import _paragraphs_html, render_page  # noqa: E402
+from .docx_source import WordSource
+from .ui_template import _paragraphs_html, render_page
 
 
 def _read_json(path: Path):
@@ -43,7 +39,7 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _atomic_write_json(path: Path, data: dict) -> None:
+def _atomic_write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -131,8 +127,8 @@ def load_workspace(
 
     raw_groups = manifest.get("groups")
     if not raw_groups:
-        hunk_files = sorted((workspace_dir / "hunks").glob("*.json")) if (workspace_dir / "hunks").is_dir() else []
-        raw_groups = [{"id": p.stem, "title": p.stem, "file": f"hunks/{p.name}"} for p in hunk_files]
+        hunk_paths = sorted((workspace_dir / "hunks").glob("*.json")) if (workspace_dir / "hunks").is_dir() else []
+        raw_groups = [{"id": p.stem, "title": p.stem, "file": f"hunks/{p.name}"} for p in hunk_paths]
 
     all_proposal_keys: list[str] = []
     has_any_notes = False
@@ -338,7 +334,10 @@ def format_push_message(workspace_dir: Path, state_path: Path, meta: dict, state
         lines.append("（目前尚未填写具体批注或状态变更，请检查 state.json。）")
     else:
         lines.append("")
-        lines.append("请读取上述 state.json，按批注和选定方案更新 hunks/*.json（页面会自动提示刷新），待我确认后再回写 .docx。")
+        lines.append(
+            "请读取上述 state.json，按批注和选定方案更新 hunks/*.json"
+            "（页面会自动提示刷新），待我确认后再回写 .docx。"
+        )
     return "\n".join(lines)
 
 
@@ -522,9 +521,13 @@ def cmd_init(args: argparse.Namespace) -> None:
     ]
     if schemes:
         for i, label in enumerate(schemes, 1):
-            columns.append({"id": f"scheme_{i}", "label": label, "role": "proposal", "default_visible": True, "weight": 4})
+            columns.append(
+                {"id": f"scheme_{i}", "label": label, "role": "proposal", "default_visible": True, "weight": 4}
+            )
     else:
-        columns.append({"id": "proposal", "label": "建议改文", "role": "proposal", "default_visible": True, "weight": 4})
+        columns.append(
+            {"id": "proposal", "label": "建议改文", "role": "proposal", "default_visible": True, "weight": 4}
+        )
     columns.append({"id": "comment", "label": "我的批注", "role": "comment", "default_visible": True, "weight": 3})
 
     manifest = {
@@ -580,7 +583,9 @@ def cmd_serve(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="coedit", description="Multi-column document co-edit CLI")
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(encoding="utf-8")
+    parser = argparse.ArgumentParser(prog="co-edit", description="Multi-column document co-edit CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_init = sub.add_parser("init", help="Scaffold a new co-edit workspace")

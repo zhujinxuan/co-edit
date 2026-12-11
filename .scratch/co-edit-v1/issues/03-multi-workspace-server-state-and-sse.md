@@ -13,3 +13,7 @@
 - [ ] `GET /w/<name>/api/state` and `POST /w/<name>/api/state` read and atomically write that workspace's lightweight `coedit-state/v1` working state without affecting other mounted workspaces.
 - [ ] `GET /w/<name>/api/events` streams SSE `reload` events when that workspace's manifest or hunk JSON files change, while ignoring working-state writes, temp files, and edits in other mounted workspaces.
 - [ ] Automated end-to-end HTTP `unittest` tests exercise single-workspace and two-workspace concurrent serving, asset/mount path-traversal rejection, atomic state round-trip, and isolated SSE reload delivery, shutting down cleanly with no hung threads.
+
+**UI details (follow the existing light slate-navy editorial design system):**
+- **Multi-workspace launcher (`GET /`):** Match the exact workspace page visual language (`#eff3f6` canvas, `15px/1.65` Chinese-friendly system sans-serif, centered max-width container, white `#ffffff` cards with `1px solid #c5d1da` borders and `0.48rem` radius). Each card displays the workspace title, a pill badge with its URL slug (`/w/<name>/`), its source `.docx` filename (or pure-text badge), and a `#164e72` primary button linking to `/w/<name>/`.
+
