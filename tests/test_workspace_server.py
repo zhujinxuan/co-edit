@@ -480,6 +480,41 @@ class WorkspaceServerTests(unittest.TestCase):
         self.assertEqual(self.request("POST", north_path, {"schema": "unversioned", "items": {}})[0], 400)
         self.assertEqual(json.loads(self.request("GET", north_path)[2]), last)
 
+    def test_state_push_watermarks_round_trip_without_breaking_v1_state(self) -> None:
+        self.start(self.first)
+        state_url = "/w/review/api/state"
+        state_file = self.first / "state.json"
+        schema = {"schema": "coedit-state/v1"}
+        legacy = {"comment": "Legacy comment"}
+        write_json(state_file, {**schema, "items": {"old": legacy}})
+        self.assertEqual(json.loads(self.request("GET", state_url)[2])["items"], {"old": legacy})
+
+        watermarks = {
+            "pushed_at": "2026-12-11T09:00:00Z",
+            "pushed_hunk_hash": "a" * 64,
+            "pushed_round": 2,
+            "pushed_comment": "Check this unit",
+            "ack_hunk_hash": "b" * 64,
+        }
+        row = {"status": "revise", "choice": "proposal", "comment": "Check this unit", **watermarks}
+        payload = {**schema, "items": {"old": legacy, "intro": row}}
+        self.assertEqual(self.request("POST", state_url, payload)[0], 200)
+        self.assertEqual(json.loads(self.request("GET", state_url)[2]), payload)
+        self.assertEqual(json.loads(state_file.read_text(encoding="utf-8")), payload)
+
+        for field, bad_value in (
+            ("pushed_at", None),
+            ("pushed_hunk_hash", 12),
+            ("pushed_round", "2"),
+            ("pushed_round", True),
+            ("pushed_comment", []),
+            ("ack_hunk_hash", {}),
+        ):
+            with self.subTest(field=field, bad_value=bad_value):
+                invalid = {**schema, "items": {"intro": {**row, field: bad_value}}}
+                self.assertEqual(self.request("POST", state_url, invalid)[0], 400)
+        self.assertEqual(json.loads(self.request("GET", state_url)[2]), payload)
+
     def test_state_get_rejects_malformed_saved_snapshots_and_recovers_after_repair(self) -> None:
         self.start(self.first)
         state_file = self.first / "state.json"
