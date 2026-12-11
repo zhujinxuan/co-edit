@@ -54,6 +54,7 @@ def _session_summaries(rows: list, token: str) -> list[dict[str, str]]:
             if isinstance(value, str):
                 summary[key] = value.replace(token, "[redacted]")
         sessions.append(summary)
+    sessions.sort(key=lambda row: tuple(row.items()))
     return sessions
 
 
@@ -85,20 +86,37 @@ def live_push_sessions() -> dict:
         port, token = _live_push_config()
         status, health = _hub_json(port, "/healthz", timeout=1.5)
         if status != 200 or health.get("ok") is not True or health.get("service") != "live-push-hub":
-            return {"hub_online": False, "sessions": []}
+            return {"hub_online": False, "hub_pid": None, "sessions": []}
     except (OSError, ValueError, HTTPException, RecursionError):
-        return {"hub_online": False, "sessions": []}
+        return {"hub_online": False, "hub_pid": None, "sessions": []}
 
+    pid = health.get("pid")
+    snapshot: dict = {"hub_online": True, "hub_pid": pid if type(pid) is int and pid > 0 else None, "sessions": []}
     if not token:
-        return {"hub_online": True, "sessions": [], "warning": "未找到 live-push token"}
+        return {**snapshot, "warning": "未找到 live-push token"}
     try:
         status, data = _hub_json(port, "/sessions", timeout=2.0, token=token)
         rows = data.get("sessions")
         if status == 200 and isinstance(rows, list):
-            return {"hub_online": True, "sessions": _session_summaries(rows, token)}
+            return {**snapshot, "sessions": _session_summaries(rows, token)}
     except (OSError, ValueError, HTTPException, RecursionError):
         pass
-    return {"hub_online": True, "sessions": [], "error": "无法读取 live-push 会话"}
+    return {**snapshot, "error": "无法读取 live-push 会话"}
+
+
+def live_push_announce(session_id: str, workspace_paths: list[str], cwd: str = "") -> bool:
+    """Ask the Hub to verify a configured Antigravity session in the background."""
+    try:
+        port, token = _live_push_config()
+        if not token:
+            return False
+        status, _ = _hub_json(
+            port, "/internal/announce", timeout=1.5, token=token,
+            payload={"session_id": session_id, "workspace_paths": workspace_paths, "cwd": cwd},
+        )
+    except (OSError, ValueError, HTTPException, RecursionError):
+        return False
+    return 200 <= status < 300
 
 
 def live_push_send(session_id: str, message: str, title: str, harness: str | None = None) -> tuple[int, dict]:

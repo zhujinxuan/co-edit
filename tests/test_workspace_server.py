@@ -46,7 +46,7 @@ class WorkspaceServerTests(unittest.TestCase):
     def start(
         self, *workspaces: str | Path, default_session_id: str = "",
     ) -> tuple[WorkspaceServer, threading.Thread]:
-        server = create_server(workspaces, default_session_id=default_session_id)
+        server = create_server(workspaces, default_session_id=default_session_id, session_poll_interval=60)
         self.port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
@@ -78,6 +78,7 @@ class WorkspaceServerTests(unittest.TestCase):
         self.assertEqual(response.status, 200)
         self.assertIn("text/event-stream", response.headers["Content-Type"])
         self.assertEqual(self.event_frame(response), b": connected\n")
+        self.assertTrue(self.event_frame(response).startswith(b"event: sessions\n"))
         return response
 
     def event_frame(self, response: http.client.HTTPResponse) -> bytes:
@@ -329,34 +330,35 @@ class WorkspaceServerTests(unittest.TestCase):
             self.assertTrue(result["hub_online"])
             self.assertEqual(len(result["sessions"]), 1)
             self.assertEqual(result["sessions"][0]["session_id"], "review-session")
-            self.assertEqual(requests.get_nowait(), ("/healthz", None, None))
-            self.assertEqual(requests.get_nowait(), ("/sessions", auth, None))
+        self.assertEqual(requests.get_nowait(), ("/healthz", None, None))
+        self.assertEqual(requests.get_nowait(), ("/sessions", auth, None))
+        self.assertTrue(requests.empty())
 
         responses["/sessions"] = (302, {})
-        status, _, body = self.request("GET", "/w/review/api/live-push/sessions")
+        status, _, body = self.request("GET", "/w/review/api/live-push/sessions?refresh=1")
         self.assertEqual((status, json.loads(body)["sessions"]), (200, []))
         self.assertEqual(requests.get_nowait(), ("/healthz", None, None))
         self.assertEqual(requests.get_nowait(), ("/sessions", auth, None))
         self.assertTrue(requests.empty())
 
     def test_discovery_degrades_when_the_hub_or_credentials_are_unavailable(self) -> None:
-        self.start(self.first)
         route = "/api/live-push/sessions"
         with socket.socket() as offline:
             offline.bind(("127.0.0.1", 0))
             with patch.dict(os.environ, {
                 "LIVE_PUSH_HOME": str(self.root), "LIVE_PUSH_PORT": str(offline.getsockname()[1]),
             }):
+                self.start(self.first)
                 status, _, body = self.request("GET", route)
-        self.assertEqual((status, json.loads(body)), (200, {"hub_online": False, "sessions": []}))
+        self.assertEqual((status, json.loads(body)), (200, {"hub_online": False, "hub_pid": None, "sessions": []}))
 
         responses = {"/healthz": (200, {"ok": True, "service": "other-service"})}
         requests = self.start_hub(responses)
-        status, _, body = self.request("GET", route)
-        self.assertEqual((status, json.loads(body)), (200, {"hub_online": False, "sessions": []}))
+        status, _, body = self.request("GET", f"{route}?refresh=1")
+        self.assertEqual((status, json.loads(body)), (200, {"hub_online": False, "hub_pid": None, "sessions": []}))
         self.assertEqual(requests.get_nowait(), ("/healthz", None, None))
         responses["/healthz"] = (200, {"ok": True, "service": "live-push-hub"})
-        status, _, body = self.request("GET", route)
+        status, _, body = self.request("GET", f"{route}?refresh=1")
         self.assertEqual(status, 200)
         result = json.loads(body)
         self.assertTrue(result["hub_online"])
@@ -386,6 +388,7 @@ class WorkspaceServerTests(unittest.TestCase):
             ])
         write_json(manifest, {**json.loads(manifest.read_text(encoding="utf-8")), "session_id": "north-session"})
         self.start(f"north={self.first}", f"south={self.second}", default_session_id="fallback-session")
+        self.assertEqual(requests.get(timeout=3), ("/healthz", None, None))
         configs = {}
         for name, (_, target, _, comment) in cases.items():
             status, _, page = self.request("GET", f"/w/{name}/")
@@ -470,6 +473,7 @@ class WorkspaceServerTests(unittest.TestCase):
         (self.root / "token").write_text("test-token", encoding="utf-8")
         requests = self.start_hub({"/send": (200, {"ok": True})})
         self.start(self.first)
+        self.assertEqual(requests.get(timeout=3), ("/healthz", None, None))
         route = "/w/review/api/live-push/send"
         target = {"session_id": "target", "hunk_id": "intro"}
         write_json(self.first / "state.json", {"schema": "invalid"})
@@ -480,6 +484,7 @@ class WorkspaceServerTests(unittest.TestCase):
         write_json(self.first / "sections/revisions.json", [{
             "id": "intro", "title": "Draft opening", "proposal": [{"type": "figure", "src": "assets/missing.png"}],
         }])
+        self.assertEqual(self.request("GET", "/w/review/")[0], 500)
         state = {"schema": "coedit-state/v1", "items": {"intro": {"comment": "Ready for another draft"}}}
         self.assertEqual(self.request("POST", "/w/review/api/state", state)[0], 200)
         status, _, body = self.request("POST", route, target)

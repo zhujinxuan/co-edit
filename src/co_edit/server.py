@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from shutil import copyfileobj
-from threading import Event, Lock
+from threading import Event, Lock, Thread
 from time import monotonic
 from typing import Any
 from urllib.parse import parse_qs, unquote
@@ -26,6 +26,7 @@ from .workspace import (
     WorkspaceSnapshot,
     atomic_write_json,
     checked_workspace_slug,
+    configured_session_id,
     group_file_path,
     load_context,
     load_workspace,
@@ -78,7 +79,9 @@ class WorkspaceMount:
     def state_path(self) -> Path:
         return self.directory / "state.json"
 
-    def render(self, default_session_id: str = "") -> tuple[str, dict]:
+    def render(
+        self, default_session_id: str = "", *, session_rows: list[dict[str, str]] | None = None,
+    ) -> tuple[str, dict]:
         return load_workspace(
             self.directory,
             assets_dir=self.assets_dir,
@@ -86,6 +89,7 @@ class WorkspaceMount:
             mounts_url_prefix=f"{self.url_prefix}/mounts",
             server_mode=True,
             default_session_id=default_session_id,
+            session_rows=session_rows,
             workspace_name=self.name,
             url_prefix=self.url_prefix,
         )
@@ -167,34 +171,95 @@ def _mount_workspaces(workspaces: Sequence[str | Path]) -> dict[str, WorkspaceMo
 
 
 class WorkspaceServer(ThreadingHTTPServer):
-    """HTTP server whose shutdown wakes and joins its SSE request handlers."""
+    """HTTP server with one Hub poller shared by all mounts and SSE streams."""
 
     daemon_threads = False
 
-    def __init__(self, mounts: dict[str, WorkspaceMount], port: int, default_session_id: str):
+    def __init__(
+        self, mounts: dict[str, WorkspaceMount], port: int, default_session_id: str, session_poll_interval: float,
+    ):
         self.mounts = mounts
         self.default_session_id = default_session_id
         self.stopping = Event()
+        self._sessions_lock = Lock()
+        self._session_probe_lock = Lock()
+        self._sessions: tuple[int, dict] | None = None
+        self._announced_keys: set[tuple[str, int]] = set()
         super().__init__(("127.0.0.1", port), WorkspaceRequestHandler)
+        self._session_poller = Thread(
+            target=self._poll_sessions, args=(session_poll_interval,), name="co-edit Hub poller", daemon=True,
+        )
+        self._session_poller.start()
+
+    def _cached_sessions(self) -> tuple[int, dict] | None:
+        with self._sessions_lock:
+            return self._sessions
+
+    def session_snapshot(self, *, refresh: bool = False) -> tuple[int, dict]:
+        if not refresh and (cached := self._cached_sessions()) is not None:
+            return cached
+        # Serialize Hub probes, but let readers continue using the previous snapshot during a probe.
+        with self._session_probe_lock:
+            if not refresh and (cached := self._cached_sessions()) is not None:
+                return cached
+            snapshot = live_push.live_push_sessions()
+            with self._sessions_lock:
+                current = self._sessions
+                if current is None or snapshot != current[1]:
+                    current = (1 if current is None else current[0] + 1, snapshot)
+                    self._sessions = current
+                return current
+
+    def _poll_sessions(self, interval: float) -> None:
+        refresh = False
+        while not self.stopping.is_set():
+            _, snapshot = self.session_snapshot(refresh=refresh)
+            self._announce_missing_sessions(snapshot)
+            if self.stopping.wait(interval):
+                return
+            refresh = True
+
+    def _announce_missing_sessions(self, snapshot: dict) -> None:
+        pid = snapshot["hub_pid"]
+        if not snapshot["hub_online"] or pid is None or snapshot.get("warning") or snapshot.get("error"):
+            return
+        active = {session["session_id"] for session in snapshot["sessions"]}
+        missing: dict[str, list[str]] = {}
+        for mount in self.mounts.values():
+            try:
+                manifest = read_manifest(mount.directory)
+            except (OSError, ValueError, RecursionError):
+                continue
+            session_id = configured_session_id(manifest, self.default_session_id)
+            if session_id and session_id not in active and (session_id, pid) not in self._announced_keys:
+                missing.setdefault(session_id, []).append(str(mount.directory))
+        for session_id, paths in missing.items():
+            if self.stopping.is_set():
+                return
+            self._announced_keys.add((session_id, pid))
+            live_push.live_push_announce(session_id, paths, cwd=paths[0])
 
     def shutdown(self) -> None:
         self.stopping.set()
         super().shutdown()
+        self._session_poller.join()
 
     def server_close(self) -> None:
         self.stopping.set()
+        self._session_poller.join()
         super().server_close()
 
 
 def create_server(
     workspaces: Sequence[str | Path], *, port: int = 0, default_session_id: str = "",
+    session_poll_interval: float = 4.0,
 ) -> WorkspaceServer:
     """Bind a loopback server without starting its request loop.
 
     Run serve_forever in a separate thread to later call shutdown, then server_close.
     Workspaces take the same directory or name=directory syntax as the CLI.
     """
-    return WorkspaceServer(_mount_workspaces(workspaces), port, default_session_id)
+    return WorkspaceServer(_mount_workspaces(workspaces), port, default_session_id, session_poll_interval)
 
 
 class WorkspaceRequestHandler(BaseHTTPRequestHandler):
@@ -314,18 +379,29 @@ class WorkspaceRequestHandler(BaseHTTPRequestHandler):
         else:
             self._send_json(200, context)
 
+    def _send_session_event(self, snapshot: dict) -> None:
+        data = json.dumps(snapshot, ensure_ascii=False)
+        self.wfile.write(f"event: sessions\ndata: {data}\n\n".encode("utf-8"))
+
     def _events(self, mount: WorkspaceMount) -> None:
         fingerprint = mount.revision_files()
+        sessions_version, snapshot = self.server.session_snapshot()
         try:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
             self.wfile.write(b": connected\n\n")
+            self._send_session_event(snapshot)
             last_send = monotonic()
             while not self.server.stopping.wait(0.25):
                 current = mount.revision_files()
                 now = monotonic()
+                version, snapshot = self.server.session_snapshot()
+                if version != sessions_version:
+                    self._send_session_event(snapshot)
+                    sessions_version = version
+                    last_send = now
                 if current != fingerprint:
                     fingerprint = current
                     self.wfile.write(b"event: reload\ndata: {}\n\n")
@@ -337,6 +413,11 @@ class WorkspaceRequestHandler(BaseHTTPRequestHandler):
             # Disconnected or non-reading EventSource client.
             return
 
+    def _send_sessions(self) -> None:
+        refresh = parse_qs(self.path.partition("?")[2]).get("refresh") == ["1"]
+        _, snapshot = self.server.session_snapshot(refresh=refresh)
+        self._send_json(200, snapshot)
+
     def do_GET(self) -> None:
         if not self._local_request():
             return
@@ -345,7 +426,7 @@ class WorkspaceRequestHandler(BaseHTTPRequestHandler):
             self._launcher()
             return
         if path == "/api/live-push/sessions":
-            self._send_json(200, live_push.live_push_sessions())
+            self._send_sessions()
             return
         mount, route = self._workspace_route(path)
         if mount is None:
@@ -356,7 +437,10 @@ class WorkspaceRequestHandler(BaseHTTPRequestHandler):
     def _get_workspace(self, mount: WorkspaceMount, route: str) -> None:
         if route in ("", "index.html"):
             try:
-                html, _ = mount.render(self.server.default_session_id)
+                cached = self.server._cached_sessions()
+                html, _ = mount.render(
+                    self.server.default_session_id, session_rows=cached[1]["sessions"] if cached else None,
+                )
             except (OSError, ValueError, KeyError, TypeError, BadZipFile, ParseError) as exc:
                 self._send_json(500, {"ok": False, "error": str(exc)})
             else:
@@ -375,7 +459,7 @@ class WorkspaceRequestHandler(BaseHTTPRequestHandler):
         elif route == "api/events":
             self._events(mount)
         elif route == "api/live-push/sessions":
-            self._send_json(200, live_push.live_push_sessions())
+            self._send_sessions()
         else:
             self.send_error(404)
 
