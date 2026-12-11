@@ -1,0 +1,1052 @@
+"""Multi-column co-edit SPA renderer with Floating Column Dock and live-push UI."""
+
+from __future__ import annotations
+
+import json
+from html import escape
+
+STYLE = r"""
+:root {
+  color-scheme: light;
+  --bg: #eff3f6;
+  --card: #ffffff;
+  --border: #c5d1da;
+  --border-soft: #d9e2ec;
+  --text: #192733;
+  --muted: #4b5f71;
+  --accent: #164e72;
+  --accent-soft: #eaf3f8;
+  --source-head: #eaf0f4;
+  --notes-head: #fff4df;
+  --proposal-head: #e3f0ea;
+  --proposal-alt-1: #e4eef9;
+  --proposal-alt-2: #efe8f8;
+  --proposal-alt-3: #e3f3f1;
+  --comment-head: #fff0d5;
+  --warn-bg: #fff7e9;
+  --warn-border: #aa6c25;
+  font: 15px/1.65 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+  color: var(--text);
+  background: var(--bg);
+}
+* { box-sizing: border-box; }
+body { margin: 0; padding-bottom: 5.5rem; }
+main {
+  max-width: 118rem;
+  margin: auto;
+  padding: 1.5rem clamp(.85rem, 2.5vw, 2.5rem);
+  overflow-wrap: anywhere;
+}
+h1, h2, h3, h4, p, dl, dd, figure, blockquote { margin: 0; }
+h1 { font-size: clamp(1.5rem, 3.2vw, 2.15rem); line-height: 1.25; }
+h2 { font-size: 1.25rem; margin-bottom: .6rem; }
+h3 { font-size: 1.08rem; line-height: 1.4; }
+a { color: #174d76; }
+section { scroll-margin-top: 1rem; }
+
+.top-header {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: .5rem;
+  padding: 1.1rem 1.3rem;
+}
+.intro { max-width: 92ch; margin-top: .55rem; white-space: pre-wrap; color: var(--text); }
+.review-meta { color: var(--muted); font-size: .86rem; margin-top: .3rem; white-space: pre-wrap; }
+.review-meta strong { color: var(--text); }
+nav.toc { display: flex; flex-wrap: wrap; gap: .4rem 1rem; margin-top: .75rem; font-size: .92rem; }
+
+.reload-banner {
+  display: none;
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  background: #164e72;
+  color: #fff;
+  padding: .6rem 1.2rem;
+  font-size: .92rem;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+.reload-banner.visible { display: flex; }
+.reload-banner button {
+  background: #fff;
+  color: #164e72;
+  border-color: #fff;
+}
+
+.toolbar-card {
+  margin-top: 1rem;
+  border: 1px solid var(--border);
+  border-radius: .5rem;
+  padding: .85rem 1.1rem;
+  background: var(--card);
+  display: flex;
+  flex-direction: column;
+  gap: .65rem;
+}
+.toolbar-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem .75rem;
+}
+.toolbar-sep {
+  width: 1px;
+  height: 1.4rem;
+  background: var(--border);
+}
+button, select, input[type="text"] {
+  font: inherit;
+  border-radius: .35rem;
+}
+button {
+  color: #143b52;
+  background: var(--accent-soft);
+  border: 1px solid #728fa3;
+  padding: .34rem .72rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+button:hover:not(:disabled) { filter: brightness(.96); }
+button:disabled { cursor: default; opacity: .55; }
+button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+button.push-btn { background: #166534; color: #fff; border-color: #166534; }
+button.filter-pill { background: #f4f7fa; border-color: var(--border); color: var(--muted); font-weight: 500; }
+button.filter-pill.active { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 650; }
+select, input[type="text"] {
+  border: 1px solid #8aa0b0;
+  background: #fff;
+  color: var(--text);
+  padding: .32rem .55rem;
+}
+.status-line { font-size: .88rem; font-weight: 650; color: var(--muted); }
+.status-line[data-unsaved="true"] { color: #8b3b18; }
+.status-line[data-error="true"] { color: #9e261d; }
+.status-line[data-ok="true"] { color: #166534; }
+
+.live-push-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem .65rem;
+  padding-top: .55rem;
+  border-top: 1px dashed var(--border);
+  font-size: .9rem;
+}
+.hub-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: .35rem;
+  padding: .2rem .55rem;
+  border-radius: 999px;
+  font-size: .82rem;
+  font-weight: 650;
+  background: #edf2f6;
+  color: var(--muted);
+}
+.hub-badge.online { background: #dcfce7; color: #166534; }
+.hub-badge.offline { background: #fee2e2; color: #991b1b; }
+
+.review-group { margin-top: 1.6rem; }
+.review-section {
+  margin-bottom: .95rem;
+  padding: .95rem 1.05rem;
+  border: 1px solid var(--border);
+  border-radius: .48rem;
+  background: var(--card);
+}
+.review-section.hidden { display: none; }
+.hunk-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: .4rem 1rem;
+}
+.hunk-badges { display: flex; flex-wrap: wrap; gap: .35rem; align-items: center; }
+.badge {
+  display: inline-block;
+  padding: .1rem .5rem;
+  border-radius: 999px;
+  font-size: .78rem;
+  font-weight: 650;
+  background: #edf2f6;
+  color: #334e68;
+}
+.badge.status-approved { background: #dcfce7; color: #166534; }
+.badge.status-revise { background: #fee2e2; color: #991b1b; }
+.badge.status-hold { background: #fef3c7; color: #92400e; }
+
+.lane-grid {
+  display: grid;
+  grid-template-columns: var(--lane-template, minmax(0, 5fr) minmax(0, 4fr) minmax(0, 3fr));
+  align-items: start;
+  gap: .65rem;
+  margin-top: .7rem;
+}
+.panel {
+  min-width: 0;
+  border: 1px solid #ced7de;
+  border-radius: .34rem;
+  background: #fff;
+}
+.panel.col-hidden { display: none; }
+.panel-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .4rem;
+  padding: .34rem .65rem;
+  font-size: .9rem;
+  font-weight: 700;
+  background: var(--source-head);
+  border-bottom: 1px solid #dce4ea;
+}
+.panel[data-col-role="notes"] .panel-heading { background: var(--notes-head); }
+.panel[data-col-role="proposal"] .panel-heading { background: var(--proposal-head); }
+.panel[data-col-role="proposal"][data-variant-idx="1"] .panel-heading { background: var(--proposal-alt-1); }
+.panel[data-col-role="proposal"][data-variant-idx="2"] .panel-heading { background: var(--proposal-alt-2); }
+.panel[data-col-role="proposal"][data-variant-idx="3"] .panel-heading { background: var(--proposal-alt-3); }
+.panel[data-col-role="comment"] .panel-heading { background: var(--comment-head); }
+.panel.is-chosen {
+  border-color: #166534;
+  box-shadow: 0 0 0 2px rgba(22, 101, 52, .16);
+}
+.chosen-pill {
+  font-size: .74rem;
+  padding: .05rem .42rem;
+  border-radius: 999px;
+  background: #166534;
+  color: #fff;
+  display: none;
+}
+.panel.is-chosen .chosen-pill { display: inline-block; }
+
+.panel-content { padding: .65rem; }
+.panel-content p { white-space: pre-wrap; }
+.panel-content p + p { margin-top: .5rem; }
+
+.source-location, .source-table caption {
+  color: #435665;
+  font-size: .8rem;
+  font-weight: 650;
+  text-align: start;
+}
+.source-location { margin-bottom: .28rem; }
+.word-figure { display: block; max-width: 100%; height: auto; border-radius: .25rem; border: 1px solid #d9e2ec; margin: .35rem 0; }
+.source-quote {
+  border-inline-start: 2px solid #9aafbd;
+  padding-inline-start: .55rem;
+  tab-size: 4;
+}
+.source-quote p { min-height: 1lh; }
+.source-block + .source-block { margin-top: .75rem; }
+.table-scroll { max-width: 100%; overflow-x: auto; padding: 1px; }
+.source-table { border-collapse: collapse; width: 100%; font-size: .86rem; }
+.source-table caption { padding-bottom: .28rem; }
+.source-table td, .source-table th {
+  min-width: 4rem;
+  border: 1px solid #c5d1da;
+  padding: .24rem .35rem;
+  text-align: start;
+  vertical-align: top;
+  white-space: pre-wrap;
+  tab-size: 4;
+}
+.source-table .row-number { min-width: 2.4rem; background: #edf2f6; color: #435665; }
+.source-table .source-header td { background: #f1f5f8; font-weight: 600; }
+
+.editor-note {
+  border-inline-start: 3px solid var(--warn-border);
+  background: var(--warn-bg);
+  margin-top: .65rem;
+  padding: .5rem .6rem;
+  font-size: .88rem;
+}
+.editor-note:first-child { margin-top: 0; }
+.editor-note h4 { font-size: .88rem; margin-bottom: .25rem; }
+
+.decision-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .45rem;
+  margin-bottom: .5rem;
+}
+.decision-controls label {
+  display: flex;
+  flex-direction: column;
+  gap: .15rem;
+  font-size: .78rem;
+  color: var(--muted);
+  flex: 1 1 7.5rem;
+}
+textarea {
+  display: block;
+  width: 100%;
+  min-height: 7.5rem;
+  resize: vertical;
+  color: inherit;
+  background: #fff;
+  border: 1px solid #8aa0b0;
+  border-radius: .28rem;
+  font: inherit;
+  padding: .5rem;
+}
+
+.pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .65rem; margin-top: .65rem; }
+.pair > div { min-width: 0; border: 1px solid #ced7de; border-radius: .3rem; }
+.pair dt { padding: .3rem .6rem; font-size: .86rem; font-weight: 700; background: #eaf0f4; }
+.pair > div + div dt { background: #e3f0ea; }
+.pair dd { padding: .48rem .6rem; }
+.references { margin-top: 1.8rem; }
+.references ul { margin: .4rem 0 0; padding-inline-start: 1.35rem; }
+.references li + li { margin-top: .25rem; }
+
+/* Floating Column Dock */
+.column-dock {
+  position: fixed;
+  right: 1.1rem;
+  bottom: 1.1rem;
+  z-index: 60;
+  background: rgba(255, 255, 255, .97);
+  border: 1px solid #728fa3;
+  border-radius: .65rem;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, .18);
+  max-width: min(92vw, 34rem);
+  backdrop-filter: blur(6px);
+}
+.dock-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .65rem;
+  padding: .48rem .75rem;
+  background: #164e72;
+  color: #fff;
+  border-radius: .58rem .58rem 0 0;
+  cursor: pointer;
+  user-select: none;
+  font-size: .88rem;
+  font-weight: 650;
+}
+.column-dock.collapsed .dock-header { border-radius: .58rem; }
+.column-dock.collapsed .dock-body { display: none; }
+.dock-body {
+  padding: .65rem .75rem .75rem;
+  display: flex;
+  flex-direction: column;
+  gap: .55rem;
+}
+.dock-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .4rem;
+}
+.col-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: .35rem;
+  padding: .28rem .58rem;
+  border-radius: 999px;
+  border: 1px solid #9ab0c0;
+  background: #f4f7fa;
+  color: var(--muted);
+  font-size: .84rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.col-toggle.on {
+  background: #e3f0ea;
+  border-color: #166534;
+  color: #14532d;
+}
+.col-toggle[data-role="source"].on { background: #eaf0f4; border-color: #334e68; color: #192733; }
+.col-toggle[data-role="notes"].on { background: #fff4df; border-color: #aa6c25; color: #7c4a12; }
+.col-toggle[data-role="comment"].on { background: #fff0d5; border-color: #b45309; color: #78350f; }
+.col-dot {
+  width: .55rem;
+  height: .55rem;
+  border-radius: 50%;
+  background: #94a3b8;
+}
+.col-toggle.on .col-dot { background: currentColor; }
+.dock-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .35rem;
+  padding-top: .45rem;
+  border-top: 1px solid #e2e8f0;
+  font-size: .8rem;
+}
+.dock-presets button {
+  padding: .2rem .5rem;
+  font-size: .8rem;
+  font-weight: 600;
+}
+
+@media screen and (max-width: 58rem) {
+  .lane-grid { grid-template-columns: minmax(0, 1fr) !important; }
+  .pair { grid-template-columns: minmax(0, 1fr); }
+}
+@media print {
+  .toolbar-card, .column-dock, .reload-banner, nav.toc { display: none !important; }
+  .lane-grid { grid-template-columns: minmax(0, 1fr) !important; }
+}
+"""
+
+APP_SCRIPT = r"""
+(() => {
+  const cfg = JSON.parse(document.getElementById("coedit-config").textContent);
+  const columns = cfg.columns;
+  const serverMode = Boolean(cfg.server_mode);
+  const storageKey = `coedit_state_${cfg.workspace_id}_${cfg.review_revision.slice(0, 12)}`;
+  const colPrefKey = `coedit_cols_${cfg.workspace_id}`;
+
+  const hunks = Array.from(document.querySelectorAll("article.review-section[data-hunk-id]"));
+  const stateStatus = document.getElementById("state-status");
+  const actionMsg = document.getElementById("action-message");
+  const exportBtn = document.getElementById("export-json");
+  const importBtn = document.getElementById("import-json");
+  const importPicker = document.getElementById("import-json-file");
+  const dock = document.getElementById("column-dock");
+  const dockToggleBtn = document.getElementById("dock-toggle");
+  const dockCount = document.getElementById("dock-count");
+
+  let visibleCols = new Set(columns.filter(c => c.default_visible !== false).map(c => c.id));
+  try {
+    const savedCols = JSON.parse(localStorage.getItem(colPrefKey) || "null");
+    if (Array.isArray(savedCols) && savedCols.length > 0) {
+      const valid = savedCols.filter(id => columns.some(c => c.id === id));
+      if (valid.length > 0) visibleCols = new Set(valid);
+    }
+  } catch {}
+
+  let state = {};
+  let dirty = false;
+  let saveTimer = null;
+
+  function report(text, kind = "info") {
+    actionMsg.textContent = text;
+    actionMsg.dataset.error = String(kind === "error");
+    actionMsg.dataset.ok = String(kind === "ok");
+  }
+
+  function applyColumnVisibility() {
+    const activeCols = columns.filter(c => visibleCols.has(c.id));
+    const template = activeCols.length
+      ? activeCols.map(c => `minmax(0, ${Number(c.weight) || 4}fr)`).join(" ")
+      : "minmax(0, 1fr)";
+    document.documentElement.style.setProperty("--lane-template", template);
+
+    document.querySelectorAll(".panel[data-col-id]").forEach(panel => {
+      panel.classList.toggle("col-hidden", !visibleCols.has(panel.dataset.colId));
+    });
+    document.querySelectorAll(".col-toggle[data-col-id]").forEach(btn => {
+      const on = visibleCols.has(btn.dataset.colId);
+      btn.classList.toggle("on", on);
+      btn.setAttribute("aria-pressed", String(on));
+    });
+    dockCount.textContent = `${activeCols.length}/${columns.length}`;
+    try {
+      localStorage.setItem(colPrefKey, JSON.stringify(Array.from(visibleCols)));
+    } catch {}
+  }
+
+  document.querySelectorAll(".col-toggle[data-col-id]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.colId;
+      if (visibleCols.has(id)) {
+        if (visibleCols.size <= 1) {
+          report("至少保留 1 个可见栏位。", "error");
+          return;
+        }
+        visibleCols.delete(id);
+      } else {
+        visibleCols.add(id);
+      }
+      applyColumnVisibility();
+    });
+  });
+
+  document.getElementById("preset-default")?.addEventListener("click", () => {
+    visibleCols = new Set(columns.filter(c => c.default_visible !== false).map(c => c.id));
+    applyColumnVisibility();
+  });
+  document.getElementById("preset-compare")?.addEventListener("click", () => {
+    const proposals = columns.filter(c => c.role === "proposal").map(c => c.id);
+    const commentCol = columns.find(c => c.role === "comment");
+    const next = new Set(proposals);
+    if (commentCol) next.add(commentCol.id);
+    if (next.size > 0) {
+      visibleCols = next;
+      applyColumnVisibility();
+    }
+  });
+  document.getElementById("preset-all")?.addEventListener("click", () => {
+    visibleCols = new Set(columns.map(c => c.id));
+    applyColumnVisibility();
+  });
+  dockToggleBtn.addEventListener("click", () => {
+    dock.classList.toggle("collapsed");
+  });
+
+  function readUiState() {
+    const items = {};
+    for (const card of hunks) {
+      const id = card.dataset.hunkId;
+      const statusSel = card.querySelector("select[data-field='status']");
+      const choiceSel = card.querySelector("select[data-field='choice']");
+      const commentEl = card.querySelector("textarea[data-field='comment']");
+      items[id] = {
+        status: statusSel ? statusSel.value : "pending",
+        choice: choiceSel ? choiceSel.value : "",
+        comment: commentEl ? commentEl.value : ""
+      };
+    }
+    return {
+      schema: "coedit-state/v1",
+      workspace_id: cfg.workspace_id,
+      source_sha256: cfg.source_sha256,
+      review_revision: cfg.review_revision,
+      updated_at: new Date().toISOString(),
+      items
+    };
+  }
+
+  function refreshCardBadges(card) {
+    const statusSel = card.querySelector("select[data-field='status']");
+    const choiceSel = card.querySelector("select[data-field='choice']");
+    const badge = card.querySelector(".js-decision-badge");
+    const statusVal = statusSel ? statusSel.value : "pending";
+    const statusLabels = { pending: "待审阅", approved: "已同意", revise: "需修改", hold: "搁置" };
+    if (badge) {
+      badge.textContent = statusLabels[statusVal] || statusVal;
+      badge.className = `badge js-decision-badge status-${statusVal}`;
+    }
+    const chosenCol = choiceSel ? choiceSel.value : "";
+    card.querySelectorAll(".panel[data-col-role='proposal']").forEach(panel => {
+      panel.classList.toggle("is-chosen", Boolean(chosenCol) && panel.dataset.colId === chosenCol);
+    });
+  }
+
+  function applyStateToUi(payload) {
+    const items = (payload && payload.items) || {};
+    for (const card of hunks) {
+      const id = card.dataset.hunkId;
+      const row = items[id] || {};
+      const statusSel = card.querySelector("select[data-field='status']");
+      const choiceSel = card.querySelector("select[data-field='choice']");
+      const commentEl = card.querySelector("textarea[data-field='comment']");
+      if (statusSel && typeof row.status === "string") statusSel.value = row.status;
+      if (choiceSel && typeof row.choice === "string") choiceSel.value = row.choice;
+      if (commentEl && typeof row.comment === "string") commentEl.value = row.comment;
+      refreshCardBadges(card);
+    }
+    state = readUiState();
+  }
+
+  async function persistState(immediate = false) {
+    const payload = readUiState();
+    state = payload;
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(payload));
+    } catch {}
+
+    if (!serverMode) {
+      dirty = true;
+      stateStatus.dataset.unsaved = "true";
+      stateStatus.textContent = "离线模式：已暂存浏览器缓存，点击「导出批注 JSON」保存文件。";
+      return;
+    }
+
+    const doSave = async () => {
+      try {
+        const res = await fetch("/api/state", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        dirty = false;
+        stateStatus.dataset.unsaved = "false";
+        stateStatus.dataset.ok = "true";
+        stateStatus.textContent = `已自动保存到磁盘 (${new Date().toLocaleTimeString()})`;
+      } catch (err) {
+        dirty = true;
+        stateStatus.dataset.unsaved = "true";
+        stateStatus.dataset.error = "true";
+        stateStatus.textContent = `自动保存失败：${err.message}`;
+      }
+    };
+
+    if (saveTimer) clearTimeout(saveTimer);
+    if (immediate) {
+      await doSave();
+    } else {
+      stateStatus.dataset.unsaved = "true";
+      stateStatus.textContent = "正在保存…";
+      saveTimer = setTimeout(doSave, 450);
+    }
+  }
+
+  for (const card of hunks) {
+    const onChange = () => {
+      refreshCardBadges(card);
+      persistState(false);
+    };
+    card.querySelectorAll("select[data-field], textarea[data-field]").forEach(el => {
+      el.addEventListener("input", onChange);
+      el.addEventListener("change", onChange);
+    });
+  }
+
+  // Group / status filters
+  let activeGroup = "ALL";
+  let activeStateFilter = "ALL";
+  function applyFilters() {
+    for (const card of hunks) {
+      const grpOk = activeGroup === "ALL" || card.dataset.group === activeGroup;
+      const st = card.querySelector("select[data-field='status']")?.value || "pending";
+      const comment = card.querySelector("textarea[data-field='comment']")?.value.trim() || "";
+      let stOk = true;
+      if (activeStateFilter === "OPEN") stOk = st !== "approved";
+      else if (activeStateFilter === "COMMENTED") stOk = Boolean(comment) || st !== "pending";
+      card.classList.toggle("hidden", !(grpOk && stOk));
+    }
+  }
+  document.querySelectorAll("[data-group-filter]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("[data-group-filter]").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      activeGroup = btn.dataset.groupFilter;
+      applyFilters();
+    });
+  });
+  document.querySelectorAll("[data-state-filter]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("[data-state-filter]").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      activeStateFilter = btn.dataset.stateFilter;
+      applyFilters();
+    });
+  });
+
+  // Export / Import JSON
+  exportBtn.addEventListener("click", () => {
+    const payload = readUiState();
+    const blob = new Blob([JSON.stringify(payload, null, 2) + "\n"], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${cfg.workspace_id}-coedit-state.json`;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    dirty = false;
+    stateStatus.dataset.unsaved = "false";
+    report("已导出审阅状态 JSON。", "ok");
+  });
+
+  importBtn.addEventListener("click", () => importPicker.click());
+  importPicker.addEventListener("change", async () => {
+    const file = importPicker.files[0];
+    importPicker.value = "";
+    if (!file) return;
+    try {
+      const data = JSON.parse((await file.text()).replace(/^\uFEFF/, ""));
+      if (!data || typeof data !== "object") throw new Error("无效 JSON");
+      // Support both coedit-state/v1 and legacy tender-review-comments/v1
+      if (data.schema === "tender-review-comments/v1" && Array.isArray(data.comments)) {
+        const items = {};
+        for (const row of data.comments) {
+          items[row.id] = { status: "pending", choice: "", comment: row.text || "" };
+        }
+        applyStateToUi({ items });
+      } else if (data.items && typeof data.items === "object") {
+        applyStateToUi(data);
+      } else {
+        throw new Error("不支持的批注文件格式");
+      }
+      await persistState(true);
+      report(`已导入「${file.name}」。`, "ok");
+    } catch (err) {
+      report(`导入失败：${err.message}`, "error");
+    }
+  });
+
+  // Backend init, Live-Push & SSE
+  async function initBackend() {
+    if (!serverMode) {
+      try {
+        const cached = JSON.parse(localStorage.getItem(storageKey) || "null");
+        if (cached) applyStateToUi(cached);
+      } catch {}
+      return;
+    }
+
+    try {
+      const res = await fetch("/api/state");
+      if (res.ok) {
+        const diskState = await res.json();
+        if (diskState && diskState.items) applyStateToUi(diskState);
+      }
+    } catch {}
+
+    const hubBadge = document.getElementById("hub-badge");
+    const sessionSelect = document.getElementById("push-session-select");
+    const sessionManual = document.getElementById("push-session-manual");
+    const refreshSessBtn = document.getElementById("push-refresh");
+    const pushBtn = document.getElementById("push-send");
+
+    async function loadSessions() {
+      try {
+        const res = await fetch("/api/live-push/sessions");
+        const data = await res.json();
+        if (data.hub_online) {
+          hubBadge.textContent = `live-push 在线 (${data.sessions.length} 会话)`;
+          hubBadge.className = "hub-badge online";
+        } else {
+          hubBadge.textContent = "live-push 离线";
+          hubBadge.className = "hub-badge offline";
+        }
+        const prev = sessionSelect.value;
+        sessionSelect.innerHTML = '<option value="">选择活跃会话（或右侧粘贴 Session ID）</option>';
+        for (const s of data.sessions || []) {
+          const opt = document.createElement("option");
+          opt.value = `${s.harness}::${s.session_id}`;
+          const label = s.title ? `${s.harness} · ${s.title}` : `${s.harness} · ${s.session_id.slice(0, 12)}`;
+          opt.textContent = `${label} (${s.cwd || ""})`;
+          sessionSelect.append(opt);
+        }
+        if (prev) sessionSelect.value = prev;
+      } catch {
+        hubBadge.textContent = "live-push 不可达";
+        hubBadge.className = "hub-badge offline";
+      }
+    }
+
+    refreshSessBtn?.addEventListener("click", loadSessions);
+    pushBtn?.addEventListener("click", async () => {
+      await persistState(true);
+      let harness = "";
+      let sessionId = sessionManual.value.trim();
+      if (!sessionId && sessionSelect.value) {
+        const parts = sessionSelect.value.split("::");
+        harness = parts[0] || "";
+        sessionId = parts[1] || "";
+      }
+      if (!sessionId) {
+        report("请先在下拉框选择会话，或在对话框运行 /live-push-id 后粘贴 Session ID。", "error");
+        return;
+      }
+      pushBtn.disabled = true;
+      try {
+        const res = await fetch("/api/live-push/send", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ session_id: sessionId, harness: harness || undefined })
+        });
+        const out = await res.json();
+        if (!res.ok || !out.ok) {
+          throw new Error(out.error || `HTTP ${res.status}`);
+        }
+        report(`已推送审阅意见到会话 ${sessionId.slice(0, 12)}…`, "ok");
+      } catch (err) {
+        report(`推送失败：${err.message}`, "error");
+      } finally {
+        pushBtn.disabled = false;
+      }
+    });
+
+    await loadSessions();
+
+    // SSE reload notification
+    try {
+      const es = new EventSource("/api/events");
+      es.addEventListener("reload", () => {
+        document.getElementById("reload-banner")?.classList.add("visible");
+      });
+    } catch {}
+  }
+
+  applyColumnVisibility();
+  initBackend();
+})();
+"""
+
+
+def _paragraphs_html(values: list[str]) -> str:
+    return "".join(f"<p>{escape(v)}</p>" for v in values)
+
+
+def render_proposal_body(values: list[str]) -> str:
+    if not values:
+        return '<p class="review-meta">本栏暂无内容。</p>'
+    wording, pending = [], []
+    for value in values:
+        label, closed, _ = value.partition("】")
+        if closed and label.startswith("【") and ("不入正文" in label or label.startswith("【待")):
+            pending.append(value)
+        else:
+            wording.append(value)
+    html_out = (
+        f'<div class="proposal-text">{_paragraphs_html(wording)}</div>'
+        if wording
+        else '<p class="review-meta">本处暂不提供替换文字。</p>'
+    )
+    if pending:
+        html_out += (
+            '<aside class="editor-note"><h4>待核提示（不入正文）</h4>'
+            f'{_paragraphs_html(pending)}</aside>'
+        )
+    return html_out
+
+
+def render_page(
+    *,
+    workspace_id: str,
+    title: str,
+    intro: str,
+    source_name: str,
+    source_sha: str,
+    review_revision: str,
+    columns: list[dict],
+    groups: list[dict],
+    references: list[str],
+    history: list[dict],
+    server_mode: bool,
+    default_session_id: str = "",
+) -> str:
+    proposal_cols = [c for c in columns if c["role"] == "proposal"]
+    multi_scheme = len(proposal_cols) > 1
+
+    # Group nav + filter pills
+    nav_links = [
+        f'<a href="#grp-{escape(g["id"])}">{escape(g["title"])}（{len(g["hunks"])}）</a>'
+        for g in groups
+    ]
+    if history:
+        nav_links.append('<a href="#history">历史口径参考</a>')
+    if references:
+        nav_links.append('<a href="#references">参考资料</a>')
+
+    group_pills = ['<button type="button" class="filter-pill active" data-group-filter="ALL">全部分组</button>']
+    for g in groups:
+        group_pills.append(
+            f'<button type="button" class="filter-pill" data-group-filter="{escape(g["id"])}">'
+            f'{escape(g["title"])}（{len(g["hunks"])}）</button>'
+        )
+
+    # Render groups and hunk cards
+    group_sections: list[str] = []
+    for g in groups:
+        cards_html: list[str] = []
+        for h in g["hunks"]:
+            hid = escape(h["id"])
+            card_id = f"hunk-{hid}"
+            panels_html: list[str] = []
+            variant_idx = 0
+            for col in columns:
+                cid = escape(col["id"])
+                role = col["role"]
+                label = escape(col["label"])
+                if role == "source":
+                    body = h["source_html"]
+                    panels_html.append(
+                        f'<div class="panel" data-col-id="{cid}" data-col-role="source">'
+                        f'<h4 class="panel-heading"><span>{label}</span></h4>'
+                        f'<div class="panel-content">{body}</div></div>'
+                    )
+                elif role == "notes":
+                    notes_list = h.get("notes") or []
+                    body = (
+                        f'<aside class="editor-note">{_paragraphs_html(notes_list)}</aside>'
+                        if notes_list
+                        else '<p class="review-meta">本项无额外评注。</p>'
+                    )
+                    panels_html.append(
+                        f'<div class="panel" data-col-id="{cid}" data-col-role="notes">'
+                        f'<h4 class="panel-heading"><span>{label}</span></h4>'
+                        f'<div class="panel-content">{body}</div></div>'
+                    )
+                elif role == "proposal":
+                    prop_lines = h["proposals"].get(col["id"], [])
+                    body = render_proposal_body(prop_lines)
+                    panels_html.append(
+                        f'<div class="panel" data-col-id="{cid}" data-col-role="proposal" data-variant-idx="{variant_idx % 4}">'
+                        f'<h4 class="panel-heading"><span>{label}</span><span class="chosen-pill">已选定</span></h4>'
+                        f'<div class="panel-content">{body}</div></div>'
+                    )
+                    variant_idx += 1
+                elif role == "comment":
+                    choice_control = ""
+                    if multi_scheme:
+                        opts = ['<option value="">未选定方案</option>']
+                        for pc in proposal_cols:
+                            opts.append(f'<option value="{escape(pc["id"])}">{escape(pc["label"])}</option>')
+                        opts.append('<option value="__keep_source__">保留原文</option>')
+                        opts.append('<option value="__custom__">按批注另写</option>')
+                        choice_control = (
+                            '<label>选定方案'
+                            f'<select data-field="choice">{"".join(opts)}</select></label>'
+                        )
+                    panels_html.append(
+                        f'<div class="panel" data-col-id="{cid}" data-col-role="comment">'
+                        f'<h4 class="panel-heading"><span>{label}</span></h4>'
+                        '<div class="panel-content">'
+                        '<div class="decision-controls">'
+                        '<label>审阅状态'
+                        '<select data-field="status">'
+                        '<option value="pending">待审阅</option>'
+                        '<option value="approved">已同意</option>'
+                        '<option value="revise">需修改</option>'
+                        '<option value="hold">搁置</option>'
+                        '</select></label>'
+                        f'{choice_control}'
+                        '</div>'
+                        f'<textarea id="{card_id}-comment" data-field="comment" placeholder="填写修改意见、补充依据或口径决定…"></textarea>'
+                        '</div></div>'
+                    )
+
+            status_badge = f'<span class="badge">{escape(h["status"])}</span>' if h.get("status") else ""
+            cards_html.append(
+                f'<article class="review-section" id="{card_id}" data-hunk-id="{hid}" data-group="{escape(g["id"])}">'
+                '<div class="hunk-header">'
+                f'<h3>{escape(h["title"])}</h3>'
+                f'<div class="hunk-badges">{status_badge}<span class="badge js-decision-badge">待审阅</span></div>'
+                '</div>'
+                f'<div class="lane-grid">{"".join(panels_html)}</div>'
+                '</article>'
+            )
+        group_sections.append(
+            f'<section class="review-group" id="grp-{escape(g["id"])}">'
+            f'<h2>{escape(g["title"])}</h2>'
+            f'{"".join(cards_html)}'
+            '</section>'
+        )
+
+    history_html = ""
+    if history:
+        h_cards = []
+        for row in history:
+            h_cards.append(
+                '<article class="review-section">'
+                f'<h3>{escape(row.get("title", ""))}</h3>'
+                f'<p class="review-meta"><strong>状态：</strong>{escape(row.get("status", ""))} ｜ <strong>来源：</strong>{escape(row.get("source", ""))}</p>'
+                '<dl class="pair">'
+                f'<div><dt>旧口径</dt><dd>{_paragraphs_html(row.get("before", []))}</dd></div>'
+                f'<div><dt>后续修订／核对结果</dt><dd>{_paragraphs_html(row.get("after", []))}</dd></div>'
+                '</dl></article>'
+            )
+        history_html = f'<section class="review-group" id="history"><h2>历史口径参考（只读）</h2>{"".join(h_cards)}</section>'
+
+    refs_html = ""
+    if references:
+        items = "".join(f"<li>{escape(r)}</li>" for r in references)
+        refs_html = f'<section class="references" id="references"><h2>参考资料</h2><ul>{items}</ul></section>'
+
+    # Floating dock column toggles
+    dock_toggles = []
+    for col in columns:
+        dock_toggles.append(
+            f'<button type="button" class="col-toggle" data-col-id="{escape(col["id"])}" data-role="{escape(col["role"])}">'
+            f'<span class="col-dot"></span><span>{escape(col["label"])}</span></button>'
+        )
+
+    live_push_bar = ""
+    if server_mode:
+        live_push_bar = f"""
+        <div class="live-push-bar">
+          <span id="hub-badge" class="hub-badge">检测 live-push…</span>
+          <select id="push-session-select" aria-label="选择目标 Agent 会话">
+            <option value="">加载会话中…</option>
+          </select>
+          <input type="text" id="push-session-manual" value="{escape(default_session_id)}" placeholder="或粘贴 /live-push-id" size="26">
+          <button type="button" id="push-refresh">刷新会话</button>
+          <button type="button" class="push-btn" id="push-send">推送审阅意见给 Agent</button>
+        </div>
+        """
+
+    config_json = json.dumps(
+        {
+            "workspace_id": workspace_id,
+            "source_sha256": source_sha,
+            "review_revision": review_revision,
+            "columns": columns,
+            "server_mode": server_mode,
+        },
+        ensure_ascii=False,
+    )
+
+    source_meta = (
+        f"源文档：{escape(source_name)} ｜ SHA-256：<code>{escape(source_sha[:16])}…</code>"
+        if source_name
+        else "模式：纯文本 / 多方案对比（未绑定 .docx 原件）"
+    )
+
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{escape(title)}</title>
+<style>{STYLE}</style>
+</head>
+<body>
+<div class="reload-banner" id="reload-banner" role="status">
+  <span>Agent 已更新磁盘上的建议稿或配置，点击刷新加载最新版本（你的批注已保存在 state.json）。</span>
+  <button type="button" onclick="location.reload()">刷新页面</button>
+</div>
+<main>
+<header class="top-header">
+  <h1>{escape(title)}</h1>
+  <p class="intro">{escape(intro)}</p>
+  <p class="review-meta">{source_meta} ｜ 审阅版本：<code>{escape(review_revision[:12])}</code></p>
+  <nav class="toc" aria-label="章节导航">{"".join(nav_links)}</nav>
+</header>
+
+<section class="toolbar-card" aria-label="审阅操作栏">
+  <div class="toolbar-row">
+    {"".join(group_pills)}
+    <span class="toolbar-sep"></span>
+    <button type="button" class="filter-pill active" data-state-filter="ALL">全部状态</button>
+    <button type="button" class="filter-pill" data-state-filter="OPEN">仅未同意</button>
+    <button type="button" class="filter-pill" data-state-filter="COMMENTED">已有批注/操作</button>
+  </div>
+  <div class="toolbar-row">
+    <button type="button" class="primary" id="export-json">导出批注 JSON</button>
+    <button type="button" id="import-json">导入批注 JSON</button>
+    <input type="file" id="import-json-file" accept=".json,application/json" hidden>
+    <span class="status-line" id="state-status">{"已连接本地服务，修改自动保存。" if server_mode else "离线模式：批注暂存浏览器，可导出 JSON。"}</span>
+    <span class="status-line" id="action-message"></span>
+  </div>
+  {live_push_bar}
+</section>
+
+{"".join(group_sections)}
+{history_html}
+{refs_html}
+</main>
+
+<aside class="column-dock" id="column-dock" aria-label="浮动栏位开关">
+  <div class="dock-header" id="dock-toggle">
+    <span>栏位控制</span>
+    <span id="dock-count"></span>
+  </div>
+  <div class="dock-body">
+    <div class="dock-toggles">{"".join(dock_toggles)}</div>
+    <div class="dock-presets">
+      <button type="button" id="preset-default">默认视图</button>
+      <button type="button" id="preset-compare">仅对比方案+批注</button>
+      <button type="button" id="preset-all">全部展开</button>
+    </div>
+  </div>
+</aside>
+
+<script id="coedit-config" type="application/json">{config_json}</script>
+<script>{APP_SCRIPT}</script>
+</body>
+</html>
+"""
