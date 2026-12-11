@@ -747,7 +747,8 @@ class WorkspaceServerTests(unittest.TestCase):
             "pushed_at": "2026-12-11T09:00:00Z", "pushed_hunk_hash": original["hunk_hash"],
             "pushed_round": original["round"], "pushed_comment": "Exact sent comment",
         }
-        state = {"schema": "coedit-state/v1", "items": {"intro": sent, "other": {"comment": "New in another tab"}}}
+        items = {"intro": sent, "other": {"comment": "New in another tab"}}
+        state = {"schema": "coedit-state/v1", "items": items}
         self.assertEqual(self.request("POST", state_url, state)[0], 200)
         archive = {"hunk_id": "intro", "hunk_hash": original["hunk_hash"], "expected": sent}
 
@@ -761,7 +762,7 @@ class WorkspaceServerTests(unittest.TestCase):
         archive["hunk_hash"] = json.loads(self.request("GET", hunk_url)[2])["hunks"]["intro"]["hunk_hash"]
         for newer in ({"comment": "Fresh draft"}, {"choice": "__keep_source__"}, {"pushed_at": "new receipt"}):
             with self.subTest(newer=newer):
-                changed = {**state, "items": {**state["items"], "intro": {**sent, **newer}}}
+                changed = {**state, "items": {**items, "intro": {**sent, **newer}}}
                 self.assertEqual(self.request("POST", state_url, changed)[0], 200)
                 attempt(False)
                 self.assertEqual(json.loads(self.request("GET", state_url)[2]), changed)
@@ -771,7 +772,7 @@ class WorkspaceServerTests(unittest.TestCase):
         attempt(False)
         saved = json.loads(self.request("GET", state_url)[2])
         self.assertEqual(saved["items"]["intro"], {**sent, "status": "pending", "comment": ""})
-        self.assertEqual(saved["items"]["other"], state["items"]["other"])
+        self.assertEqual(saved["items"]["other"], items["other"])
 
     def test_state_get_rejects_malformed_saved_snapshots_and_recovers_after_repair(self) -> None:
         self.start(self.first)

@@ -22,7 +22,6 @@ from .ui_template import (
     _paragraphs_html,
     render_hunk_payload,
     render_page,
-    render_proposal_body,
     sanitize_source_html,
 )
 

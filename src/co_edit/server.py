@@ -42,7 +42,9 @@ from .workspace import (
 
 _STATE_SCHEMA = "coedit-state/v1"
 _MAX_CONTEXT_COUNT = 20
-_WORKSPACE_READ_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, BadZipFile, ParseError, RuntimeError)
+_WORKSPACE_READ_ERRORS = (
+    OSError, ValueError, KeyError, TypeError, AttributeError, BadZipFile, ParseError, RuntimeError,
+)
 
 
 _STATE_TEXT_FIELDS = (
