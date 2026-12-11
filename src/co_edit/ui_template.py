@@ -292,6 +292,27 @@ select, input[type="text"] {
 .source-table .row-number { min-width: 2.4rem; background: #edf2f6; color: #435665; }
 .source-table .source-header td { background: #f1f5f8; font-weight: 600; }
 
+.proposal-table-wrap { margin: .5rem 0; }
+.proposal-table { border-collapse: collapse; width: 100%; font-size: .86rem; background: #fff; }
+.proposal-table caption {
+  color: #435665;
+  font-size: .8rem;
+  font-weight: 650;
+  text-align: start;
+  padding-bottom: .28rem;
+}
+.proposal-table th, .proposal-table td {
+  min-width: 3.6rem;
+  border: 1px solid #c5d1da;
+  padding: .24rem .38rem;
+  text-align: start;
+  vertical-align: top;
+  white-space: pre-wrap;
+  tab-size: 4;
+}
+.proposal-table thead th { background: #edf5f0; font-weight: 650; color: #192733; }
+.proposal-table tbody tr:nth-child(even) td { background: #fafcfb; }
+
 .editor-note {
   border-inline-start: 3px solid var(--warn-border);
   background: var(--warn-bg);
@@ -1203,28 +1224,100 @@ class ProposalFigure:
     alt: str = ""
 
 
+@dataclass(frozen=True)
+class ProposalTable:
+    """A structured table rendered in a proposal lane."""
+
+    headers: tuple[str, ...]
+    rows: tuple[tuple[str, ...], ...]
+    caption: str = ""
+
+
+_MD_SEP_CELL = re.compile(r"^:?-{2,}:?$")
+
+
+def _diff_inline(value: str) -> str:
+    return _DIFF_TAG.sub(r"<\1>", escape(value))
+
+
 def _diff_paragraph(value: str) -> str:
-    content = _DIFF_TAG.sub(r"<\1>", escape(value))
-    return f"<p>{content}</p>"
+    return f"<p>{_diff_inline(value)}</p>"
 
 
-def render_proposal_body(values: list[str | ProposalFigure]) -> str:
+def _split_md_row(line: str) -> list[str] | None:
+    stripped = line.strip()
+    if not stripped.startswith("|") or not stripped.endswith("|") or len(stripped) < 3:
+        return None
+    cells = [cell.strip() for cell in stripped[1:-1].split("|")]
+    return cells if cells else None
+
+
+def _is_md_separator(line: str, expected_cols: int) -> bool:
+    cells = _split_md_row(line)
+    if cells is None or len(cells) != expected_cols:
+        return False
+    return all(bool(_MD_SEP_CELL.match(c)) for c in cells)
+
+
+def _render_proposal_table(table: ProposalTable) -> str:
+    caption = f"<caption>{_diff_inline(table.caption)}</caption>" if table.caption else ""
+    head_html = ""
+    if table.headers:
+        ths = "".join(f"<th>{_diff_inline(h)}</th>" for h in table.headers)
+        head_html = f"<thead><tr>{ths}</tr></thead>"
+    body_rows = []
+    for row in table.rows:
+        tds = "".join(f"<td>{_diff_inline(cell)}</td>" for cell in row)
+        body_rows.append(f"<tr>{tds}</tr>")
+    return (
+        '<div class="table-scroll proposal-table-wrap">'
+        f'<table class="proposal-table">{caption}{head_html}'
+        f'<tbody>{"".join(body_rows)}</tbody></table></div>'
+    )
+
+
+def render_proposal_body(values: list[str | ProposalFigure | ProposalTable]) -> str:
     if not values:
         return '<p class="review-meta">本栏暂无内容。</p>'
     wording, pending = [], []
-    for value in values:
+    i = 0
+    n = len(values)
+    while i < n:
+        value = values[i]
         if isinstance(value, ProposalFigure):
             caption = f"<figcaption>{escape(value.caption)}</figcaption>" if value.caption else ""
             wording.append(
                 f'<figure class="proposal-figure"><img src="{escape(value.src)}" alt="{escape(value.alt)}"'
                 f' loading="lazy">{caption}</figure>'
             )
+            i += 1
+            continue
+        if isinstance(value, ProposalTable):
+            wording.append(_render_proposal_table(value))
+            i += 1
+            continue
+        # Detect consecutive Markdown pipe-table rows: header + separator + body rows
+        header_cells = _split_md_row(value)
+        if header_cells is not None and i + 1 < n and isinstance(values[i + 1], str) and _is_md_separator(values[i + 1], len(header_cells)):
+            rows: list[tuple[str, ...]] = []
+            j = i + 2
+            while j < n and isinstance(values[j], str):
+                row_cells = _split_md_row(values[j])
+                if row_cells is None:
+                    break
+                if len(row_cells) < len(header_cells):
+                    row_cells.extend([""] * (len(header_cells) - len(row_cells)))
+                rows.append(tuple(row_cells[: len(header_cells)]))
+                j += 1
+            wording.append(_render_proposal_table(ProposalTable(headers=tuple(header_cells), rows=tuple(rows))))
+            i = j
             continue
         label, closed, _ = value.partition("】")
         if closed and label.startswith("【") and ("不入正文" in label or label.startswith("【待")):
             pending.append(_diff_paragraph(value))
         else:
             wording.append(_diff_paragraph(value))
+        i += 1
     html_out = (
         f'<div class="proposal-text">{"".join(wording)}</div>'
         if wording

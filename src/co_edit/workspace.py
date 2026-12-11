@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 from .assets import normalize_asset_mounts, resolve_asset_reference, static_asset_url
 from .docx_source import AnchorSelection, WordSource
-from .ui_template import ProposalFigure, _paragraphs_html, render_page, render_proposal_body, sanitize_source_html
+from .ui_template import ProposalFigure, ProposalTable, _paragraphs_html, render_page, render_proposal_body, sanitize_source_html
 
 DEFAULT_CONTEXT_COUNT = 3
 
@@ -162,24 +162,47 @@ def _proposal_reader(
     static_dir: Path,
     inline_assets: bool,
     server_mode: bool,
-) -> Callable[[dict, str], dict[str, list[str | ProposalFigure]]]:
+) -> Callable[[dict, str], dict[str, list[str | ProposalFigure | ProposalTable]]]:
 
-    def proposal_blocks(value: object, where: str) -> list[str | ProposalFigure]:
+    def proposal_blocks(value: object, where: str) -> list[str | ProposalFigure | ProposalTable]:
         if isinstance(value, str):
             return [value]
         if value is None:
             return []
         if not isinstance(value, list):
-            raise ValueError(f"{where} must be text or a list of paragraphs and figures")
+            raise ValueError(f"{where} must be text or a list of paragraphs, tables, and figures")
 
-        blocks: list[str | ProposalFigure] = []
+        blocks: list[str | ProposalFigure | ProposalTable] = []
         for index, block in enumerate(value):
             if isinstance(block, str):
                 blocks.append(block)
                 continue
             at = f"{where}[{index}]"
-            if not isinstance(block, dict) or block.get("type") != "figure":
-                raise ValueError(f"{at} must be a paragraph or a figure block")
+            if not isinstance(block, dict):
+                raise ValueError(f"{at} must be a paragraph, table, or figure block")
+            btype = block.get("type")
+            if btype == "table":
+                headers = block.get("headers", [])
+                rows = block.get("rows", [])
+                caption = block.get("caption", "")
+                if not isinstance(headers, list) or not all(isinstance(h, str) for h in headers):
+                    raise ValueError(f"{at}.headers must be a list of strings")
+                if not isinstance(rows, list) or not all(
+                    isinstance(r, list) and all(isinstance(c, str) for c in r) for r in rows
+                ):
+                    raise ValueError(f"{at}.rows must be a list of string lists")
+                if not isinstance(caption, str):
+                    raise ValueError(f"{at}.caption must be text")
+                blocks.append(
+                    ProposalTable(
+                        headers=tuple(headers),
+                        rows=tuple(tuple(r) for r in rows),
+                        caption=caption,
+                    )
+                )
+                continue
+            if btype != "figure":
+                raise ValueError(f"{at} must be a paragraph, table, or figure block")
             src, alt, caption = block.get("src"), block.get("alt", ""), block.get("caption", "")
             if not isinstance(src, str):
                 raise ValueError(f"{at}.src must be an assets/<file> or mounts/<alias>/<file> reference")
@@ -201,7 +224,7 @@ def _proposal_reader(
             blocks.append(ProposalFigure(src=url, alt=alt, caption=caption))
         return blocks
 
-    def proposals_for(row: dict, where: str) -> dict[str, list[str | ProposalFigure]]:
+    def proposals_for(row: dict, where: str) -> dict[str, list[str | ProposalFigure | ProposalTable]]:
         if isinstance(row.get("proposals"), dict):
             return {k: proposal_blocks(v, f"{where}.proposals[{k!r}]") for k, v in row["proposals"].items()}
         if "proposal" in row:
