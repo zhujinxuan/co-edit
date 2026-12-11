@@ -110,9 +110,16 @@ class WorkspaceServerTests(unittest.TestCase):
         self.assertEqual(len(review_selects), 1)
         self.assertIn("disabled", review_selects[0])
         buttons = {attrs.get("id"): attrs for attrs in markup.attributes("button")}
-        for control in ("export-json", "import-json", "push-send"):
+        for control in ("export-json", "import-json"):
             self.assertIn("disabled", buttons[control])
         self.assertIn("hidden", buttons["retry-state"])
+        self.assertNotIn("push-send", buttons)
+        self.assertNotIn("推送审阅意见给 Agent".encode(), initial)
+        [push] = [attrs for attrs in markup.attributes("button") if "data-hunk-push" in attrs]
+        self.assertIn("disabled", push)
+        self.assertIn("推送此条意见".encode(), initial)
+        [badge] = [attrs for attrs in markup.attributes("span") if "data-push-lifecycle" in attrs]
+        self.assertIn("hidden", badge)
         write_json(self.first / "sections/revisions.json", [{"id": "intro", "proposal": "Fresh revision"}])
         status, _, current = self.request("GET", "/w/review/index.html")
         self.assertEqual(status, 200)
@@ -269,7 +276,7 @@ class WorkspaceServerTests(unittest.TestCase):
         self.assertFalse((self.first / "state.json").exists())
 
     def start_hub(
-        self, responses: dict[str, tuple[int, dict]],
+        self, responses: dict[str, tuple[int, dict]], *, send_release: threading.Event | None = None,
     ) -> Queue[tuple[str, str | None, dict | None]]:
         requests: Queue[tuple[str, str | None, dict | None]] = Queue()
 
@@ -279,6 +286,8 @@ class WorkspaceServerTests(unittest.TestCase):
 
             def respond(self, data: dict | None = None) -> None:
                 requests.put((self.path, self.headers.get("Authorization"), data))
+                if self.path == "/send" and send_release is not None:
+                    send_release.wait(3)
                 status, payload = responses.get(self.path, (404, {}))
                 body = json.dumps(payload).encode()
                 self.send_response(status)
@@ -395,11 +404,13 @@ class WorkspaceServerTests(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertNotIn(token.encode(), page)
             configs[name] = get_config(page.decode())
+            page_markup = ReviewMarkup(page.decode())
             [manual] = [
-                attrs for attrs in ReviewMarkup(page.decode()).attributes("input")
+                attrs for attrs in page_markup.attributes("input")
                 if attrs.get("id") == "push-session-manual"
             ]
             self.assertEqual(manual["value"], target)
+            self.assertEqual(sum("data-hunk-push" in attrs for attrs in page_markup.attributes("button")), 2)
             for version in ("过期批注", comment):
                 state = {"schema": "coedit-state/v1", "items": {
                     "intro": {"status": "revise", "choice": "__keep_source__", "comment": version},
@@ -468,6 +479,50 @@ class WorkspaceServerTests(unittest.TestCase):
         self.assertEqual((status, json.loads(body)["ok"]), (409, False))
         self.assertNotIn(token.encode(), body)
         self.assertNotIn(b"private Hub detail", body)
+
+    def test_inline_push_receipt_describes_the_digest_sent_before_concurrent_edits(self) -> None:
+        (self.root / "token").write_text("test-token", encoding="utf-8")
+        release = threading.Event()
+        requests = self.start_hub({"/send": (200, {"ok": True})}, send_release=release)
+        manifest_path = self.first / "coedit.json"
+        hunk = {"id": "intro", "title": "Inline opening", "proposal": "Old draft", "round": 1}
+        manifest = {"workspace_id": "review", "groups": [{"id": "main", "hunks": [hunk]}]}
+        write_json(manifest_path, manifest)
+        self.start(self.first)
+        self.assertEqual(requests.get(timeout=3), ("/healthz", None, None))
+        status, _, body = self.request("GET", "/w/review/")
+        self.assertEqual(status, 200)
+        html = body.decode()
+        [card] = ReviewMarkup(html).attributes("article")
+        sent_comment = "  批注原文\n多行  "
+        items = {"intro": {"comment": sent_comment}}
+        state = {"schema": "coedit-state/v1", "items": items}
+        state_route = "/w/review/api/state"
+        self.assertEqual(self.request("POST", state_route, state)[0], 200)
+        with ThreadPoolExecutor() as pool:
+            result = pool.submit(
+                self.request, "POST", "/w/review/api/live-push/send", {"session_id": "target", "hunk_id": "intro"},
+            )
+            try:
+                path, _, payload = requests.get(timeout=3)
+                self.assertEqual(path, "/send")
+                assert payload is not None
+                digest = payload["message"]
+                self.assertIn(f"目标 hunk 文件：{manifest_path.resolve()}", digest)
+                self.assertIn(get_config(html)["review_revision"], digest)
+                self.assertIn(sent_comment, digest)
+                self.assertNotIn("新打字", digest)
+                hunk.update(proposal="New draft", round=2)
+                write_json(manifest_path, manifest)
+                items["intro"]["comment"] = "新打字"
+                self.assertEqual(self.request("POST", state_route, state)[0], 200)
+            finally:
+                release.set()
+            status, _, body = result.result()
+        receipt = json.loads(body)
+        self.assertEqual((status, receipt["pushed_hunk_hash"]), (200, card["data-hunk-hash"]))
+        self.assertEqual((receipt["pushed_round"], receipt["pushed_comment"]), (1, sent_comment))
+        self.assertEqual(json.loads(self.request("GET", state_route)[2]), state)
 
     def test_unreadable_review_inputs_never_wake_the_agent(self) -> None:
         (self.root / "token").write_text("test-token", encoding="utf-8")

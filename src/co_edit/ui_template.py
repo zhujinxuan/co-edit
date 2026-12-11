@@ -127,6 +127,11 @@ button.primary { background: var(--accent); color: #fff; border-color: var(--acc
 }
 .launcher .enter-review:hover { filter: brightness(.96); }
 button.push-btn { background: #166534; color: #fff; border-color: #166534; }
+.hunk-push-footer { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; margin-top: .55rem; }
+.hunk-push-footer [hidden] { display: none; }
+.hunk-push-footer .badge[data-push-lifecycle="waiting"] { background: #fef3c7; color: #854d0e; }
+.hunk-push-footer .badge[data-push-lifecycle="replied"] { background: #ccfbf1; color: #115e59; }
+.hunk-push-footer .badge[data-push-lifecycle="confirmed"] { background: #dcfce7; color: #166534; }
 button.filter-pill { background: var(--control-bg); border-color: var(--border); color: var(--muted); font-weight: 500; }
 button.filter-pill.active { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 650; }
 select, input[type="text"] {
@@ -524,6 +529,10 @@ APP_SCRIPT = r"""
   try { dock.classList.toggle("collapsed", localStorage.getItem(dockPrefKey) === "collapsed"); } catch {}
 
   const reviewControls = document.querySelectorAll("select[data-field], textarea[data-field]");
+  const sessionManual = document.getElementById("push-session-manual");
+  const pushWatermarks = new Map();
+  const pushesInFlight = new Set();
+  const pushCooldowns = new Set();
   let stateReady = !serverMode;
   let refreshContextVisibility;
 
@@ -608,18 +617,19 @@ APP_SCRIPT = r"""
     try { localStorage.setItem(dockPrefKey, collapsed ? "collapsed" : "expanded"); } catch {}
   });
 
+  function reviewFields(card) {
+    return {
+      status: card.querySelector("select[data-field='status']")?.value || "pending",
+      choice: card.querySelector("select[data-field='choice']")?.value || "",
+      comment: card.querySelector("textarea[data-field='comment']")?.value || ""
+    };
+  }
+
   function readUiState() {
-    const items = {};
+    const items = Object.create(null);
     for (const card of hunks) {
       const id = card.dataset.hunkId;
-      const statusSel = card.querySelector("select[data-field='status']");
-      const choiceSel = card.querySelector("select[data-field='choice']");
-      const commentEl = card.querySelector("textarea[data-field='comment']");
-      items[id] = {
-        status: statusSel ? statusSel.value : "pending",
-        choice: choiceSel ? choiceSel.value : "",
-        comment: commentEl ? commentEl.value : ""
-      };
+      items[id] = { ...pushWatermarks.get(id), ...reviewFields(card) };
     }
     return {
       schema: "coedit-state/v1",
@@ -629,6 +639,48 @@ APP_SCRIPT = r"""
       updated_at: new Date().toISOString(),
       items
     };
+  }
+
+  function pushLifecycle(card) {
+    const row = pushWatermarks.get(card.dataset.hunkId);
+    if (!row?.pushed_at) return "idle";
+    const updated = row.pushed_hunk_hash !== card.dataset.hunkHash || Number(card.dataset.round) > row.pushed_round;
+    if (!updated) return "waiting";
+    return row.ack_hunk_hash === card.dataset.hunkHash ? "confirmed" : "replied";
+  }
+
+  function refreshPushControls(card) {
+    const button = card.querySelector("[data-hunk-push]");
+    if (!button) return;
+    const id = card.dataset.hunkId;
+    const { status, choice, comment } = reviewFields(card);
+    const hasFeedback = status !== "pending" || choice || comment.trim();
+    const hasTarget = Boolean(sessionManual.value.trim());
+    button.disabled = !stateReady || !hasFeedback || !hasTarget || pushesInFlight.has(id) || pushCooldowns.has(id);
+    button.title = !hasFeedback ? "请先选择方案、修改状态或填写批注"
+      : !hasTarget ? "请先选择会话或填写 Session ID" : "";
+    const lifecycle = pushLifecycle(card);
+    const badge = card.querySelector("[data-push-lifecycle]");
+    const text = {
+      idle: "",
+      waiting: "已推送 · 等待 Agent 处理中…",
+      replied: `Agent 已更新 · 第 ${card.dataset.round} 轮待复核`,
+      confirmed: "已确认"
+    };
+    badge.dataset.pushLifecycle = lifecycle;
+    badge.textContent = text[lifecycle];
+    badge.hidden = lifecycle === "idle";
+    badge.title = lifecycle === "waiting" ? pushWatermarks.get(id).pushed_at : "";
+    const reapprove = card.querySelector("[data-hunk-reapprove]");
+    reapprove.hidden = !(stateReady && lifecycle === "replied" && status === "approved");
+  }
+
+  function acknowledgeVersion(card, approved) {
+    const id = card.dataset.hunkId;
+    const row = pushWatermarks.get(id) || {};
+    if (approved) row.ack_hunk_hash = card.dataset.hunkHash;
+    else delete row.ack_hunk_hash;
+    pushWatermarks.set(id, row);
   }
 
   function refreshCardBadges(card) {
@@ -645,6 +697,7 @@ APP_SCRIPT = r"""
     card.querySelectorAll(".panel[data-col-role='proposal']").forEach(panel => {
       panel.classList.toggle("is-chosen", Boolean(chosenCol) && panel.dataset.colId === chosenCol);
     });
+    refreshPushControls(card);
   }
 
   function applyStateToUi(payload) {
@@ -652,6 +705,13 @@ APP_SCRIPT = r"""
     for (const card of hunks) {
       const id = card.dataset.hunkId;
       const row = items[id] || {};
+      const watermarks = pushWatermarks.get(id) || {};
+      for (const key of ["pushed_at", "pushed_hunk_hash", "pushed_comment", "ack_hunk_hash"]) {
+        if (typeof row[key] === "string") watermarks[key] = row[key];
+      }
+      if (Number.isInteger(row.pushed_round)) watermarks.pushed_round = row.pushed_round;
+      if (typeof row.status === "string" && row.status !== "approved") delete watermarks.ack_hunk_hash;
+      pushWatermarks.set(id, watermarks);
       const statusSel = card.querySelector("select[data-field='status']");
       const choiceSel = card.querySelector("select[data-field='choice']");
       const commentEl = card.querySelector("textarea[data-field='comment']");
@@ -729,14 +789,22 @@ APP_SCRIPT = r"""
   }
 
   for (const card of hunks) {
-    const onChange = () => {
+    const onChange = event => {
       if (!stateReady) return;
+      if (event.target.dataset.field === "status") {
+        acknowledgeVersion(card, event.target.value === "approved");
+      }
       refreshCardBadges(card);
       editState();
     };
     card.querySelectorAll("select[data-field], textarea[data-field]").forEach(el => {
-      el.addEventListener("input", onChange);
-      el.addEventListener("change", onChange);
+      el.addEventListener(el.tagName === "SELECT" ? "change" : "input", onChange);
+    });
+    card.querySelector("[data-hunk-reapprove]")?.addEventListener("click", () => {
+      if (!stateReady || pushLifecycle(card) !== "replied") return;
+      acknowledgeVersion(card, true);
+      refreshPushControls(card);
+      editState();
     });
   }
 
@@ -750,7 +818,7 @@ APP_SCRIPT = r"""
       const choice = card.querySelector("select[data-field='choice']")?.value || "";
       const comment = card.querySelector("textarea[data-field='comment']")?.value.trim() || "";
       let stOk = true;
-      if (activeStateFilter === "OPEN") stOk = st !== "approved";
+      if (activeStateFilter === "OPEN") stOk = st !== "approved" || pushLifecycle(card) === "replied";
       else if (activeStateFilter === "COMMENTED") stOk = Boolean(comment || choice) || st !== "pending";
       card.classList.toggle("hidden", !(grpOk && stOk));
     }
@@ -1051,7 +1119,7 @@ APP_SCRIPT = r"""
       stateReady = true;
       for (const control of reviewControls) control.disabled = false;
       exportBtn.disabled = importBtn.disabled = false;
-      document.getElementById("push-send").disabled = false;
+      hunks.forEach(refreshPushControls);
       stateStatus.textContent = "已连接本地服务，修改自动保存。";
     }
     retry.addEventListener("click", loadDiskState);
@@ -1061,9 +1129,7 @@ APP_SCRIPT = r"""
   function initLivePush() {
     const hubBadge = document.getElementById("hub-badge");
     const sessionSelect = document.getElementById("push-session-select");
-    const sessionManual = document.getElementById("push-session-manual");
     const refreshSessBtn = document.getElementById("push-refresh");
-    const pushBtn = document.getElementById("push-send");
     const targetKey = workspaceStorageKey("live-push-target");
     const configuredId = sessionManual.defaultValue;
     let target = { session_id: configuredId };
@@ -1097,6 +1163,7 @@ APP_SCRIPT = r"""
       target = next;
       syncSelection();
       try { localStorage.setItem(targetKey, JSON.stringify(target)); } catch {}
+      hunks.forEach(refreshPushControls);
     }
 
     sessionManual.addEventListener("input", () => {
@@ -1150,32 +1217,50 @@ APP_SCRIPT = r"""
       }
     });
 
-    pushBtn.addEventListener("click", async () => {
-      if (!stateReady) return;
-      const { session_id: sessionId, harness } = target;
-      if (!sessionId) {
-        report("请先在下拉框选择会话，或在对话框运行 /live-push-id 后粘贴 Session ID。", "error");
-        return;
-      }
-      pushBtn.disabled = true;
-      try {
-        if (!await flushState()) throw new Error("审阅状态未保存，未推送");
-        const res = await fetch(apiUrl("live-push/send"), {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ session_id: sessionId, harness })
-        });
-        const out = await res.json();
-        if (!res.ok || !out.ok) {
-          throw new Error(out.error || `HTTP ${res.status}`);
+    for (const card of hunks) {
+      const push = card.querySelector("[data-hunk-push]");
+      push?.addEventListener("click", async () => {
+        if (!stateReady || push.disabled) return;
+        const { session_id: sessionId, harness } = target;
+        const id = card.dataset.hunkId;
+        const oldAck = pushWatermarks.get(id)?.ack_hunk_hash;
+        pushesInFlight.add(id);
+        pushCooldowns.add(id);
+        refreshPushControls(card);
+        setTimeout(() => {
+          pushCooldowns.delete(id);
+          refreshPushControls(card);
+        }, 1500);
+        try {
+          if (!await flushState()) throw new Error("审阅状态未保存，未推送");
+          const res = await fetch(apiUrl("live-push/send"), {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ session_id: sessionId, harness, hunk_id: id })
+          });
+          const out = await res.json();
+          if (!res.ok || !out.ok) throw new Error(out.error || `HTTP ${res.status}`);
+
+          // Merge the receipt into current state; the reviewer may have kept typing during delivery.
+          const row = pushWatermarks.get(id) || {};
+          row.pushed_at = out.pushed_at;
+          row.pushed_hunk_hash = out.pushed_hunk_hash;
+          row.pushed_round = out.pushed_round;
+          row.pushed_comment = out.pushed_comment;
+          if (row.ack_hunk_hash === oldAck) delete row.ack_hunk_hash;
+          pushWatermarks.set(id, row);
+          editState();
+        } catch (err) {
+          report(`推送失败：${err.message}`, "error");
+          return;
+        } finally {
+          pushesInFlight.delete(id);
+          refreshPushControls(card);
         }
-        report(`已推送审阅意见到会话 ${sessionId.slice(0, 12)}…`, "ok");
-      } catch (err) {
-        report(`推送失败：${err.message}`, "error");
-      } finally {
-        pushBtn.disabled = false;
-      }
-    });
+        if (await flushState()) report(`已推送此条意见到会话 ${sessionId.slice(0, 12)}…`, "ok");
+        else report("已推送此条意见，但未能将推送记录保存到磁盘。", "error");
+      });
+    }
 
     return updateSessions;
   }
@@ -1477,6 +1562,14 @@ def render_page(
     proposal_variants = {col["id"]: index % 4 for index, col in enumerate(proposal_cols)}
     multi_scheme = len(proposal_cols) > 1
     pending_state = " disabled" if server_mode else ""
+    push_footer = (
+        '<div class="hunk-push-footer">'
+        '<button type="button" class="push-btn" data-hunk-push disabled'
+        ' title="请先选择方案、修改状态或填写批注">推送此条意见</button>'
+        '<span class="badge" data-push-lifecycle="idle" role="status" hidden></span>'
+        '<button type="button" data-hunk-reapprove hidden>确认此版本</button>'
+        '</div>'
+    ) if server_mode else ""
 
     # Group nav + filter pills
     nav_links = [
@@ -1547,6 +1640,7 @@ def render_page(
                         '</div>'
                         f'<textarea id="{card_id}-comment" data-field="comment"{pending_state}'
                         ' placeholder="填写修改意见、补充依据或口径决定…"></textarea>'
+                        f'{push_footer}'
                         '</div></div>'
                     )
 
@@ -1630,7 +1724,6 @@ def render_page(
           </select>
           <input type="text" id="push-session-manual" value="{escape(default_session_id)}" placeholder="或粘贴 /live-push-id" size="26">
           <button type="button" id="push-refresh" title="立即刷新会话列表" aria-label="立即刷新会话列表">↻</button>
-          <button type="button" class="push-btn" id="push-send" disabled>推送审阅意见给 Agent</button>
         </div>
         """
 

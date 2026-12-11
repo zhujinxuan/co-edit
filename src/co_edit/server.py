@@ -522,7 +522,7 @@ class WorkspaceRequestHandler(BaseHTTPRequestHandler):
                 title=f"co-edit: {snapshot.title}",
                 harness=harness,
             )
-        except (OSError, ValueError, KeyError, TypeError, BadZipFile, ParseError):
+        except (OSError, ValueError, KeyError, TypeError, BadZipFile, ParseError, RecursionError):
             self._send_json(500, {"ok": False, "error": "无法读取工作区或已保存的审阅状态，未推送"})
             return
         if code == 200:
