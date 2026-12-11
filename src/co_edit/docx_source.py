@@ -30,7 +30,6 @@ WORD_RUN_BREAKS = {
 IMAGE_MIMES = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
     ".gif": "image/gif",
     ".webp": "image/webp",
 }
@@ -93,49 +92,58 @@ class WordSource:
                 raise ValueError(f"{docx_path} has no Word document body")
             self.paragraphs = body.findall(W + "p")
             self.tables = body.findall(W + "tbl")
-            rels = ET.fromstring(zf.read("word/_rels/document.xml.rels"))
-            self.images = {
-                rel.attrib["Id"]: rel.attrib["Target"]
-                for rel in rels
-                if rel.attrib.get("Type", "").endswith("/image")
-                and rel.get("TargetMode") != "External"
-            }
+            self.images: dict[str, str] = {}
             self._media_bytes: dict[str, bytes] = {}
-            for target in set(self.images.values()):
-                member = normpath(target if target.startswith("/") else f"/word/{target}").lstrip("/")
-                if member in zf.namelist():
+            try:
+                rels = zf.read("word/_rels/document.xml.rels")
+            except KeyError:
+                # A document without relationships need not have this part.
+                return
+            for rel in ET.fromstring(rels):
+                if rel.get("Type", "").endswith("/image") and rel.get("TargetMode") != "External":
+                    target = rel.attrib["Target"]
+                    member = normpath(target if target.startswith("/") else f"/word/{target}").lstrip("/")
+                    self.images[rel.attrib["Id"]] = member
+            for member in set(self.images.values()):
+                try:
                     self._media_bytes[member] = zf.read(member)
+                except KeyError:
+                    continue
 
-    def _image_src(self, member: str, ext: str) -> str | None:
+    def _image_src(self, member: str) -> str | None:
+        if member in self._extracted:
+            return self._extracted[member]
         raw = self._media_bytes.get(member)
         if raw is None:
             return None
+        ext = PurePosixPath(member).suffix.lower()
+        if ext == ".jpeg":
+            ext = ".jpg"
         mime = IMAGE_MIMES.get(ext)
         if not mime:
             return None
-        if self.inline_assets or self.assets_dir is None:
+        if self.inline_assets:
             encoded = b64encode(raw).decode("ascii")
-            return f"data:{mime};base64,{encoded}"
-        if member not in self._extracted:
+            src = f"data:{mime};base64,{encoded}"
+        elif self.assets_dir is not None:
             self.assets_dir.mkdir(parents=True, exist_ok=True)
-            digest = sha256(raw).hexdigest()[:10]
-            stem = PurePosixPath(member).stem
-            filename = f"docx-{stem}-{digest}{ext}"
+            filename = f"docx-{sha256(raw).hexdigest()}{ext}"
             out_path = self.assets_dir / filename
             if not out_path.exists():
                 out_path.write_bytes(raw)
-            self._extracted[member] = f"{self.assets_url_prefix}/{filename}"
-        return self._extracted[member]
+            src = f"{self.assets_url_prefix}/{filename}"
+        else:
+            return None
+        self._extracted[member] = src
+        return src
 
     def drawing_html(self, drawing: ET.Element) -> str:
         figures: list[str] = []
         for image in drawing.iter(BLIP_TAG):
-            target = self.images.get(image.get(EMBED_ATTR, ""), "")
-            if not target:
+            member = self.images.get(image.get(EMBED_ATTR, ""))
+            if not member:
                 continue
-            ext = PurePosixPath(target).suffix.lower()
-            member = normpath(target if target.startswith("/") else f"/word/{target}").lstrip("/")
-            src = self._image_src(member, ext)
+            src = self._image_src(member)
             if not src:
                 continue
             figures.append(
@@ -146,19 +154,26 @@ class WordSource:
 
     def paragraph_html(self, paragraph: ET.Element) -> str:
         parts: list[str] = []
+        text: list[str] = []
+
+        def flush_text(underlined: bool) -> None:
+            if text:
+                value = escape("".join(text))
+                parts.append(f"<u>{value}</u>" if underlined else value)
+                text.clear()
+
         for run in paragraph.iter(W + "r"):
-            value = "".join(
-                (child.text or "") if child.tag == W + "t" else WORD_RUN_BREAKS.get(child.tag, "")
-                for child in run
-            )
-            if value:
-                escaped = escape(value)
-                underline = run.find(f"{W}rPr/{W}u")
-                if underline is not None and underline.get(W + "val") not in ("none", "0", "false"):
-                    escaped = f"<u>{escaped}</u>"
-                parts.append(escaped)
-            for drawing in run.findall(W + "drawing"):
-                parts.append(self.drawing_html(drawing))
+            underline = run.find(f"{W}rPr/{W}u")
+            underlined = underline is not None and underline.get(W + "val") not in ("none", "0", "false")
+            for child in run:
+                if child.tag == W + "drawing":
+                    flush_text(underlined)
+                    parts.append(self.drawing_html(child))
+                else:
+                    value = (child.text or "") if child.tag == W + "t" else WORD_RUN_BREAKS.get(child.tag, "")
+                    if value:
+                        text.append(value)
+            flush_text(underlined)
         return "".join(parts)
 
     def render_table(self, table: ET.Element, table_index: int, anchor: dict, where: str) -> str:
@@ -181,7 +196,9 @@ class WordSource:
                 colspan = "" if span is None else f' colspan="{int(span.attrib[W + "val"])}"'
                 content = "".join(f"<p>{self.paragraph_html(p)}</p>" for p in cell.findall(W + "p"))
                 cells.append(f"<td{colspan}>{content}</td>")
-            header = ' class="source-header"' if row.find(f"{W}trPr/{W}tblHeader") is not None else ""
+            flag = row.find(f"{W}trPr/{W}tblHeader")
+            is_header = flag is not None and flag.get(W + "val") not in ("0", "false", "off")
+            header = ' class="source-header"' if is_header else ""
             rendered_rows.append(
                 f'<tr{header} data-source-row="{row_index}">'
                 f'<th scope="row" class="row-number" aria-label="原表第 {row_index} 行">{row_index}</th>'

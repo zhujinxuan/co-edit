@@ -608,10 +608,11 @@ APP_SCRIPT = r"""
     for (const card of hunks) {
       const grpOk = activeGroup === "ALL" || card.dataset.group === activeGroup;
       const st = card.querySelector("select[data-field='status']")?.value || "pending";
+      const choice = card.querySelector("select[data-field='choice']")?.value || "";
       const comment = card.querySelector("textarea[data-field='comment']")?.value.trim() || "";
       let stOk = true;
       if (activeStateFilter === "OPEN") stOk = st !== "approved";
-      else if (activeStateFilter === "COMMENTED") stOk = Boolean(comment) || st !== "pending";
+      else if (activeStateFilter === "COMMENTED") stOk = Boolean(comment || choice) || st !== "pending";
       card.classList.toggle("hidden", !(grpOk && stOk));
     }
   }

@@ -21,7 +21,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from .docx_source import WordSource
 from .ui_template import _paragraphs_html, render_page
@@ -120,7 +120,7 @@ def load_workspace(
         source_sha = _sha256_file(docx_path)
         word_source = WordSource(
             docx_path,
-            assets_dir=assets_dir,
+            assets_dir=assets_dir if assets_dir is not None else workspace_dir / "assets",
             assets_url_prefix=assets_url_prefix,
             inline_assets=inline_assets,
         )
@@ -133,6 +133,7 @@ def load_workspace(
     all_proposal_keys: list[str] = []
     has_any_notes = False
     loaded_groups: list[dict] = []
+    hunk_anchor_metadata: dict[str, dict] = {}
     rev_hasher = hashlib.sha256()
     rev_hasher.update(source_sha.encode("utf-8"))
     rev_hasher.update(json.dumps(manifest, ensure_ascii=False, sort_keys=True).encode("utf-8"))
@@ -184,6 +185,9 @@ def load_workspace(
                 v = row["proposal"]
                 proposals["proposal"] = [v] if isinstance(v, str) else list(v or [])
 
+            anchor_metadata = {key: row[key] for key in ("para_id", "anchor_meta") if key in row}
+            if anchor_metadata:
+                hunk_anchor_metadata[hid] = anchor_metadata
             hunks_out.append({
                 "id": hid,
                 "title": str(row.get("title") or hid),
@@ -191,6 +195,7 @@ def load_workspace(
                 "source_html": source_html,
                 "notes": notes,
                 "proposals": proposals,
+                **anchor_metadata,
             })
         loaded_groups.append({"id": gid, "title": gtitle, "hunks": hunks_out})
 
@@ -228,6 +233,7 @@ def load_workspace(
         "review_revision": review_revision,
         "columns": columns,
         "hunk_titles": {h["id"]: h["title"] for g in loaded_groups for h in g["hunks"]},
+        "hunk_anchor_metadata": hunk_anchor_metadata,
     }
     return html, meta
 
@@ -539,6 +545,8 @@ def cmd_init(args: argparse.Namespace) -> None:
         "groups": [{"id": "main", "title": "正文修订", "file": "hunks/main.json"}],
         "refs": [],
     }
+    if args.session_id:
+        manifest["session_id"] = args.session_id
     _atomic_write_json(ws / "coedit.json", manifest)
 
     sample_hunk: dict = {
@@ -560,11 +568,16 @@ def cmd_init(args: argparse.Namespace) -> None:
 def cmd_render(args: argparse.Namespace) -> None:
     ws = Path(args.workspace).resolve()
     out_path = Path(args.out).resolve() if args.out else (ws / "review.html")
-    assets_dir = None if args.inline_assets else (out_path.parent / "assets")
+    assets_dir = ws / "assets"
+    try:
+        assets_url_prefix = quote(Path(os.path.relpath(assets_dir, out_path.parent)).as_posix())
+    except ValueError:
+        # On Windows a relative URL is impossible across drive letters.
+        assets_url_prefix = assets_dir.as_uri()
     html, meta = load_workspace(
         ws,
         assets_dir=assets_dir,
-        assets_url_prefix="assets",
+        assets_url_prefix=assets_url_prefix,
         inline_assets=args.inline_assets,
         server_mode=False,
     )
@@ -593,6 +606,7 @@ def main() -> None:
     p_init.add_argument("--docx", default="", help="Optional baseline .docx path")
     p_init.add_argument("--title", default="", help="Review title")
     p_init.add_argument("--schemes", default="", help="Comma-separated scheme names for multi-scheme comparison")
+    p_init.add_argument("--session-id", default="", help="Optional workspace live-push session ID")
     p_init.set_defaults(func=cmd_init)
 
     p_render = sub.add_parser("render", help="Render standalone offline HTML")
