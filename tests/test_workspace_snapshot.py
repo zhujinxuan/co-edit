@@ -154,7 +154,9 @@ class WorkspaceSnapshotTests(unittest.TestCase):
         payload = snapshot.hunk_payload("table")
         self.assertEqual(payload["hunk_hash"], snapshot.hunk_hashes["table"])
         self.assertEqual((payload["round"], payload["agent_reply"]), (2, "Changed the units"))
-        self.assertEqual(payload["reply_history"], [{"round": 1, "reply": "Drafted the table", "comment": "", "at": ""}])
+        self.assertEqual(
+            payload["reply_history"], [{"round": 1, "reply": "Drafted the table", "comment": "", "at": ""}]
+        )
         self.assertIn("Changed &lt;draft&gt;", payload["status_badge"])
         lanes = payload["lanes"]
         self.assertEqual(set(lanes), {"source", "notes", "draft", "alternative"})

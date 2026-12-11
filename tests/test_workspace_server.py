@@ -200,7 +200,9 @@ class WorkspaceServerTests(unittest.TestCase):
         self.assertIn("<summary>查看历史轮次 (1)</summary>", comment_lane)
         self.assertIn("Check &lt;sum&gt;", comment_lane)
         self.assertIn("Used &lt;source&gt;.", comment_lane)
-        [history] = [attrs for attrs in ReviewMarkup(comment_lane).attributes("details") if "data-reply-history" in attrs]
+        [history] = [
+            attrs for attrs in ReviewMarkup(comment_lane).attributes("details") if "data-reply-history" in attrs
+        ]
         self.assertNotIn("open", history)
 
     def test_launcher_and_named_workspaces_render_independently(self) -> None:
@@ -520,9 +522,11 @@ class WorkspaceServerTests(unittest.TestCase):
             payload = sent[target]
             self.assertEqual((payload["deliver_as"], payload["harness"]), ("auto", harness))
             digest = payload["message"]
-            for text in (f"工作区：{name}", str(directory.resolve()), str(directory.resolve() / "state.json"),
-                         str(directory.resolve() / "sections/revisions.json"), configs[name]["review_revision"],
-                         "Target opening", "需修改", "保留原文", comment, "agent_reply", "round", "仅修订", "完整", "原子"):
+            for text in (
+                f"工作区：{name}", str(directory.resolve()), str(directory.resolve() / "state.json"),
+                str(directory.resolve() / "sections/revisions.json"), configs[name]["review_revision"],
+                "Target opening", "需修改", "保留原文", comment, "agent_reply", "round", "仅修订", "完整", "原子",
+            ):
                 self.assertIn(text, digest)
             for text in ("过期批注", "other-hunk", "Excluded title", "不得放入推送", "untouched",
                          "南区批注" if name == "north" else "北区批注"):
@@ -779,7 +783,9 @@ class WorkspaceServerTests(unittest.TestCase):
         atomic_write_json(self.second / "sections/revisions.json", [{"id": "intro", "proposal": "Only south changed"}])
         self.assertEqual(self.expect_event(south, "hunks_updated")["hunk_ids"], ["intro"])
         self.assertTrue(self.event_frame(north).startswith(b":"))
-        atomic_write_json(self.first / "sections/revisions.json", [{"id": "intro", "proposal": "A longer north revision"}])
+        atomic_write_json(
+            self.first / "sections/revisions.json", [{"id": "intro", "proposal": "A longer north revision"}]
+        )
         self.assertEqual(self.expect_event(north, "hunks_updated")["hunk_ids"], ["intro"])
         self.assertTrue(self.event_frame(south).startswith(b":"))
         write_json(self.first / "replacement.json", [])

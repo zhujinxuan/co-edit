@@ -434,7 +434,7 @@ class WorkspaceRequestHandler(BaseHTTPRequestHandler):
 
     def _send_event(self, name: str, payload: dict) -> None:
         data = json.dumps(payload, ensure_ascii=False)
-        self.wfile.write(f"event: {name}\ndata: {data}\n\n".encode("utf-8"))
+        self.wfile.write(f"event: {name}\ndata: {data}\n\n".encode())
 
     def _events(self, mount: WorkspaceMount) -> None:
         reload_payload = {"reason": "structure"}
