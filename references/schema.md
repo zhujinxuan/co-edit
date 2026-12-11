@@ -1,0 +1,140 @@
+# Co-edit v1 schema
+
+`coedit.json`, hunk files, and `state.json` are UTF-8 JSON stored in the task's workspace. They have separate purposes: the manifest defines the review, hunks contain the authored content, and state stores reviewer decisions. The examples below are files in the same workspace.
+
+## `coedit.json`
+
+Example: a two-scheme review with a single hunk file.
+
+```json
+{
+  "workspace_id": "summary",
+  "title": "Executive summary",
+  "intro": "Compare the two phrasings before choosing one.",
+  "columns": [
+    {"id": "source", "label": "Original", "role": "source", "weight": 5},
+    {"id": "notes", "label": "Rationale", "role": "notes", "default_visible": false},
+    {"id": "scheme_1", "label": "Concise", "role": "proposal"},
+    {"id": "scheme_2", "label": "Detailed", "role": "proposal"},
+    {"id": "comment", "label": "Review", "role": "comment"}
+  ],
+  "groups": [{"id": "main", "title": "Summary", "file": "hunks/main.json"}],
+  "refs": ["Draft report §1"]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `workspace_id` | Workspace slug; when absent, the directory name. For `serve`, use ASCII letters, digits, `_` or `-`. A `name=path` argument overrides the slug in served URLs, browser storage, and newly saved state; it does not rewrite the manifest. Use a nonempty unique name; duplicate names or directories in one server invocation are errors. |
+| `title`, `intro` | Optional display text. The title defaults to the effective slug; the intro defaults to empty. |
+| `baseline_docx` | Optional path to a read-only `.docx`; absolute or relative to the workspace. Missing or empty means text-only. A nonempty path must exist. |
+| `columns` | Optional ordered list of column objects. Each has `id`, `label`, and `role` (`source`, `notes`, `proposal`, `comment`). Use distinct IDs, one source and comment lane, optional notes, and one or more proposals. `default_visible` defaults to `true` for explicit columns; `weight` is a positive relative width, default `4`. Define proposal IDs to match hunk content. If columns are omitted or empty, the renderer supplies source, optional notes (hidden by default), one proposal lane per discovered `proposals` key (or `proposal`), and comment. |
+| `groups` | Optional ordered list. Each group has `id`, an optional `title` (defaults to `id`), and either `file` (hunk JSON path relative to the workspace) or `hunks` (an inline hunk array, used in preference to `file`). If omitted or empty, load `hunks/*.json` in filename order, excluding dotfiles and `*.tmp.json`. Use unique group IDs. |
+| `asset_mounts` | Optional object mapping aliases (ASCII letters, digits, `_` or `-`) to read-only directory paths, absolute or relative to this workspace. Example: `{"plots": "../store/plots"}`. See [figure paths](#proposals-and-figures). |
+| `session_id` | Optional `live-push` conversation ID for this workspace. Used to prefill the served page ahead of `serve --session-id`; a target remembered in that browser for this workspace takes precedence over both. This is an ID, not the Hub token. |
+| `refs` | Optional array of plain-text reference entries. |
+| `history_file`, `history` | Optional read-only historical reference. Set `history_file` to a workspace-relative JSON file or supply an inline `history` array (`history_file` takes precedence when nonempty). Rows can contain text `title`, `status`, `source`, and text arrays `before`, `after`. This does not record review actions. |
+
+**Legacy fallback:** `render` and `serve` use `review.json` only if there is no `coedit.json` file. The legacy manifest supplies `title`, `intro`, `baseline_docx`, and `refs`; sorted root-level `hunks-*.json` files become groups named by filename stem, and `history.json`, if present, supplies history. The input files are read without migration. A served legacy directory can still acquire `state.json` and extracted `assets/`.
+
+## Hunk arrays
+
+Save the following as `hunks/main.json` for the example manifest above:
+
+```json
+[
+  {
+    "id": "scope-01",
+    "title": "Inspection cadence",
+    "source": ["Inspect access roads monthly."],
+    "notes": ["State when the seasonal schedule applies."],
+    "proposals": {
+      "scheme_1": ["Inspect access roads <del>monthly</del><ins>monthly during the rainy season</ins>."],
+      "scheme_2": ["During the rainy season, inspect all access roads once per month."]
+    }
+  }
+]
+```
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Required hunk ID. Use a unique stable string across the whole workspace: state and context links use it as their key. |
+| `title`, `status` | Optional display title (defaults to `id`) and a read-only badge. Hunk `status` does not set the review decision in `state.json`. |
+| `anchors` | Optional array of DOCX selections. A nonempty array requires `baseline_docx`; see below. |
+| `source`, `source_html` | Optional text paragraph or array of text paragraphs for `source`; optional basic formatting markup for `source_html`. Source text is escaped; source HTML only retains allowlisted formatting elements and strips their attributes. When present together, the renderer appends inline text and HTML after the anchored source. |
+| `notes` | Optional array of plain-text editorial notes. |
+| `proposal`, `proposals` | `proposal` feeds the lane whose ID is `proposal`; `proposals` maps proposal column IDs to bodies, taking precedence over `proposal` when it is an object. See [body syntax](#proposals-and-figures). |
+| `para_id`, `anchor_meta` | Optional reserved metadata, preserved as supplied. Prefer a paragraph ID string and a JSON object respectively. In v1 neither field resolves an anchor, changes context, nor writes back to Word. Put these fields on the hunk, not inside an anchor object. |
+
+### DOCX anchors
+
+`"anchors": [{"p": [2, 3]}, {"tbl": 1, "rows": [1, 3]}]` selects `/body/p[2]`, `/body/p[3]`, and rows 1 and 3 of `/body/tbl[1]`. Each anchor is exactly one of:
+
+- `{"p": [2, 3]}` — a nonempty list of top-level paragraph indices.
+- `{"tbl": 1}` — one top-level table, all rows.
+- `{"tbl": 1, "rows": [1, 3]}` — one top-level table with a nonempty row subset.
+
+Each kind is numbered separately starting at 1. Rows are also 1-based, and list order is respected. Out-of-bounds indices and duplicates within a `p` or `rows` array are errors. Headers, footers and paragraphs inside table cells are not addressable as `/body/p[n]`.
+
+### Proposals and figures
+
+Each proposal body is a paragraph string or an ordered array of paragraph strings and figure objects. `null`, a missing proposal, or an empty array can leave a lane empty. Bare `<del>…</del>` and `<ins>…</ins>` in proposal strings are the only interpreted tags; attribute-bearing and other tags are escaped. A string beginning with a bracketed label such as `【待核】` or `【不入正文】` goes in the pending-check callout rather than the proposal wording.
+
+```json
+[
+  "Inspect the two access routes shown below.",
+  {"type": "figure", "src": "assets/site-map.png", "alt": "Two access routes", "caption": "Inspection area"},
+  {"type": "figure", "src": "mounts/plots/route-profile.svg"},
+  "【待核】Confirm whether the second route is open year-round."
+]
+```
+
+`type` must be `figure`; `src` must point to an existing GIF, JPEG, PNG, SVG, or WebP via `assets/<relative-file>` or `mounts/<alias>/<relative-file>`. `alt` and `caption` are optional plain text. Declare mounts in the manifest and use `/` between path components. Files must resolve inside the named root, including after symlink resolution. Direct paths and remote URLs are not figure sources.
+
+By default, extracted DOCX images are written to workspace `assets/` with content-hash names, and existing proposal figures are referenced without copying. `render` uses URLs relative to the output HTML where possible, including for mounts; on Windows, cross-volume references become `file:` URLs. `render --inline-assets` embeds the supported images instead. Served pages always use workspace-scoped asset URLs.
+
+## `state.json`: `coedit-state/v1`
+
+| Field | Meaning |
+| --- | --- |
+| `schema` | Required for API writes: `"coedit-state/v1"`. |
+| `items` | Required object keyed by hunk ID. A browser snapshot includes each rendered hunk; each item is an object with the text fields below. |
+| `workspace_id` | Effective workspace slug, included by the browser. |
+| `source_sha256` | Baseline file SHA-256 as a hex string; `""` for text-only. Included by the browser. |
+| `review_revision` | Full deterministic SHA-256 hex digest, included by the browser (the page displays its first 12 characters). Covers the baseline SHA-256 string, the parsed manifest serialized with sorted keys, and the raw file-backed hunk JSON bytes in group order. Inline hunks are part of the manifest. `state.json`, asset bytes, and separately loaded history bytes are not inputs. |
+| `updated_at` | Browser-generated ISO 8601 UTC timestamp of the snapshot. |
+
+Example of an `items` value:
+
+```json
+{
+  "scope-01": {"status": "revise", "choice": "scheme_1", "comment": "Specify which roads."}
+}
+```
+
+- `status`: `pending` (`待审阅`, UI default), `approved` (`已同意`), `revise` (`需修改`), or `hold` (`搁置`).
+- `choice`: empty string (no choice), a proposal column ID, `__keep_source__` (`保留原文`), or `__custom__` (`按批注另写`). The UI exposes choices only when there are multiple proposal columns.
+- `comment`: free text; empty string by default.
+
+The server validates `schema`, the `items` object and the types of these three fields when present; it does not enforce decision enums, ID membership, or a revision match. A save atomically replaces the complete workspace state file (last write wins; no merge, history, or compare-and-swap). Before the first save, the state endpoint returns `{"schema":"coedit-state/v1","items":{}}`. For reliable handoff, wait for the saved indicator or export JSON; served edits are debounced.
+
+On a served reload the page applies the saved fields to matching hunk IDs even if `review_revision` changed. The next save stamps the whole snapshot with the page's current revision, including any carried decisions. Offline browser drafts are scoped to the workspace and revision; JSON import applies matching IDs without comparing revision or baseline hashes. It also accepts legacy `tender-review-comments/v1` with a `comments` array of `{ "id": "…", "text": "…" }` rows. In a served page import also saves to disk. The hashes identify the snapshot's review inputs; they do not attest to when individual decisions were made.
+
+## Local HTTP interface
+
+Use the URL printed by `serve` (loopback `127.0.0.1`; `--port 0` is the default). `GET /` redirects to the only workspace with HTTP `302` or serves the multi-workspace launcher. The other routes are relative to `/w/<name>/` except where noted. State and wake POSTs use `Content-Type: application/json`.
+
+| Method and path | Result |
+| --- | --- |
+| `GET /w/<name>/` or `/w/<name>/index.html` | Live review HTML from disk (`Cache-Control: no-store`). |
+| `GET /w/<name>/assets/<rel>` or `/w/<name>/mounts/<alias>/<rel>` | Local or mounted file, read-only; missing or out-of-root targets return `404`. |
+| `GET /w/<name>/api/state` | Saved state from that workspace, or the empty state above. |
+| `POST /w/<name>/api/state` | Replace that workspace's state with a `coedit-state/v1` object; success returns `{"ok":true,"path":"<absolute state.json path>"}`. |
+| `GET /w/<name>/api/context` | Read adjacent baseline body elements, with overlapping hunk proposals. See query below. |
+| `GET /w/<name>/api/events` | SSE emits `event: reload` on manifest/hunk file fingerprint changes, not for `state.json` or another mount. The page shows a reload banner; it does not auto-reload. |
+| `GET /api/live-push/sessions` or `/w/<name>/api/live-push/sessions` | Discovery reports `hub_online`, `sessions`, and an optional `warning` or `error` on degraded access. Session objects include `session_id`, `harness`, and optional `title` and `cwd`. |
+| `POST /w/<name>/api/live-push/send` | Body requires a nonblank `session_id`; optional `harness` is `omp` or `antigravity`. Reads the already saved workspace state and wakes the target with a Chinese digest of non-default decisions and comments, workspace path and state path. Returns `{"ok":true}` on successful delivery. The page flushes state first; the endpoint itself does not save. |
+
+The Hub runs on `127.0.0.1:$LIVE_PUSH_PORT` (default `17321`). The server reads `$LIVE_PUSH_HOME/token` (default `~/.live-push/token`) locally; the token is not part of the workspace schema or browser API.
+
+**Context query:** `?direction=after&anchor_index=2&count=3` counts from an exclusive, 1-based cursor in the *mixed* sequence of top-level paragraphs and tables in document order. This is not the number in `/body/p[n]` or `/body/tbl[n]` if the types are interleaved. `direction` is `before` or `after`; `count` defaults to `3` and ranges from `1` to `20`. Elements come back in document order. The response is `{"elements":[…],"has_more":false}`; each element has `body_index`, `anchor`, original `html`, and `revisions`, a list of `{ "hunk_id": "…", "proposals": { "scheme_1": "<rendered HTML>" } }` objects. A subset of table rows overlaps its containing table; previews are the overlapping hunk's proposal bodies, not a computed per-paragraph diff. Invalid parameters or cursors return `400`; a valid query in a text-only workspace returns an empty window. Static HTML includes the hunk's selected source only, not the neighboring elements, context modes, or a context service.
