@@ -1,7 +1,7 @@
 # 会话列表改用订阅推送（SSE）替代手动「刷新会话」按钮
 
 Type: enhancement
-Status: needs-triage
+Status: resolved
 
 ## 背景与需求
 
@@ -19,3 +19,4 @@ Status: needs-triage
 ## Comments
 
 - 2026-12-11: 用户在审阅康平 10MW 微观选址报告时提出，记录至 Ticket 后续统一排期实现。
+- 2026-12-11: 已由 [v2 Ticket 01](../../co-edit-v2/issues/01-antigravity-announce-and-sse-session-subscription.md) 解决。工作区共享服务端 Hub 轮询，通过 SSE 自动更新在线状态与会话列表；保留小型立即刷新图标。模拟 Hub 回归覆盖初始及变更事件；Chromium 验证刷新不覆盖手动填写的会话 ID。

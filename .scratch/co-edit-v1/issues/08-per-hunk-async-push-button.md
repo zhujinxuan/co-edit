@@ -1,7 +1,7 @@
 # 支持按单条审阅意见（per-hunk）异步推送给 Agent
 
 Type: feature
-Status: needs-triage
+Status: resolved
 
 ## 背景与需求
 
@@ -21,3 +21,4 @@ Status: needs-triage
 ## Comments
 
 - 2026-12-11: 用户在审阅康平 10MW 微观选址报告时提出，记录至 Ticket 后续统一排期实现。
+- 2026-12-11: 已由 [v2 Ticket 03](../../co-edit-v2/issues/03-per-hunk-manual-async-push-and-wake-digest.md) 解决。移除顶部全量推送；每条 hunk 可先保存再单独推送，回执记录实际发送的版本、轮次和批注。Chromium 对接本地模拟 Hub 验证仅投递选中的 hunk，其他意见未被发送。

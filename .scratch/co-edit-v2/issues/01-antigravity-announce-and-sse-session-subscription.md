@@ -6,7 +6,7 @@
 
 **Blocked by:** None
 
-**Status:** done
+**Status:** resolved
 
 - [x] `live_push.live_push_sessions()` includes `hub_pid` from `/healthz` alongside `hub_online`, `sessions`, and optional `warning`/`error`, never leaking the bearer token.
 - [x] Add `live_push.live_push_announce(session_id, workspace_paths, cwd="")` posting to `POST /internal/announce` with the server-side bearer token and short timeout, degrading silently on failure.
@@ -16,4 +16,8 @@
 - [x] UI dropdown (`src/co_edit/ui_template.py`) synthesizes a selectable entry for any workspace-configured `session_id` not yet present in Hub `/sessions` (labeled `待校验，推送时按需验证`), updates live on `event: sessions` without overwriting a focused or user-edited manual `session_id` input, and replaces the prominent "刷新会话" button with a subtle icon-only refresh button calling `?refresh=1`.
 - [x] Automated `unittest` coverage against a mock Hub verifies single-shot announce deduplication, re-announce on `hub_pid` change, initial + incremental `event: sessions` SSE frames, `?refresh=1`, and synthetic dropdown rendering.
 
-Session discovery is shared across mounts. Announcements include all mounted paths configured for that ID. Workspace file changes still use the existing SSE reload behavior until ticket 04.
+## Answer
+
+Session discovery is shared across mounts. Announcements include all mounted paths configured for that ID. Session snapshots carry a server epoch and version so a slow refresh cannot replace newer SSE data.
+
+**Verification:** [`test_session_subscription.py`](../../../tests/test_session_subscription.py) covers authenticated announce, PID deduplication and restart, shared cache and explicit refresh, distinct server epochs, and delivery of initial and changed snapshots to open tabs. Chromium with a loopback mock Hub showed the configured unverified target and preserved a manually typed target through refresh. The [final gates](../spec.md#resolution-and-verification) passed.

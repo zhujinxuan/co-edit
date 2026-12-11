@@ -1,6 +1,6 @@
 # Spec: `co-edit` v2 — Per-Hunk Async Live-Push Loop, Session Subscription & Multi-Round Feedback
 
-Status: ready-for-agent
+Status: resolved
 
 ## Source Tickets
 
@@ -27,11 +27,11 @@ Deliver a focused v2 upgrade strictly inside the `co-edit` repository (zero chan
 
 1. **Proactive Antigravity Announce & Synthetic Configured Session Entry**: When `co-edit` serves a workspace with a configured `session_id` that is absent from Hub `GET /sessions`, the server calls Hub `POST /internal/announce` once per `(session_id, hub_pid)` (re-announcing only if the Hub restarts with a new `pid`). In the UI dropdown, any configured `session_id` is always listed with an explicit status label (`已验证在线` vs. `待校验·推送时按需验证`).
 2. **Shared Background Session Polling + SSE Push**: `WorkspaceServer` runs a single lightweight background poller (3–5 s interval, shared across all mounted workspaces and SSE clients) against Hub `/healthz` and `/sessions`. Whenever Hub reachability, `hub_pid`, or the normalized session list changes, `GET /w/<name>/api/events` pushes `event: sessions` to connected tabs. The manual refresh control is demoted to a subtle icon button (for immediate reconnect after a Hub restart). Session SSE updates never overwrite a focused or user-edited manual `session_id` input.
-3. **Strictly Per-Hunk Manual Async Push**: Remove the top global push button. Each hunk's `comment` lane gains a manual per-hunk push button (`推送此条意见`), enabled whenever the hunk has a non-`pending` status, a selected scheme, or a non-empty comment. Clicking it flushes `state.json`, records per-hunk push watermarks (`pushed_at`, `pushed_hunk_hash`, `pushed_round`, `pushed_comment`), and sends a targeted single-hunk wake message to `POST /w/<name>/api/live-push/send` instructing the agent to revise only that hunk and write back `agent_reply` and incremented `round`.
+3. **Strictly Per-Hunk Manual Async Push**: The global push button is removed. Each `comment` lane has a manual `推送此条意见` button, enabled after state loads when a target session and non-default feedback are present. A click saves `state.json`, sends only that hunk's feedback via `POST /w/<name>/api/live-push/send`, and merges the delivery receipt's watermarks (`pushed_at`, `pushed_hunk_hash`, `pushed_round`, `pushed_comment`) into the latest reviewer state.
 4. **Read/Write-Separated Multi-Round Feedback & In-Place Hot-Patch**:
    - **Data separation**: `hunks/*.json` (written by the agent) supports optional per-hunk fields `round` (int, default `1`), `agent_reply` (string), and `reply_history` (`[{round, comment, reply, at}]`). `state.json` (written by the browser) stores optional per-hunk push watermark fields alongside `status`, `choice`, `comment`. Browser auto-save and agent hunk edits never contend on the same file.
    - **Per-hunk lifecycle**: `idle` (未推送) → `waiting` (已推送，等待 Agent 处理中) → `replied` (Agent 已回传第 N 轮修订，待复核) → `confirmed` (用户二次确认/标为已同意). While `waiting`, the button enforces a 1–2 s anti-double-click cooldown but remains clickable so the reviewer can edit their comment and re-push anytime.
-   - **In-place SSE hot-patch**: `GET /w/<name>/api/events` distinguishes hunk-level content changes from manifest-level structural changes. When only hunk payloads change, the server emits `event: hunks_updated` (with changed hunk IDs) and the browser fetches `GET /w/<name>/api/hunks?ids=...` to patch only the changed hunk card's content regions (`source`, `notes`, `proposal` lanes, `agent_reply` / round badge) in place — preserving scroll position, all other hunks' DOM and expanded `.docx` context, and any focused or dirty `comment` textarea. If a hunk's `comment` textarea is **unfocused** and still equals its `pushed_comment` snapshot when an agent update arrives, the browser archives the previous comment into a collapsible "上轮批注" summary and clears the textarea for the next round; otherwise the textarea is left untouched. When `manifest.json` structure changes (columns or hunk ordering/membership), SSE emits `event: reload` and falls back to the non-intrusive top reload banner.
+   - **In-place SSE hot-patch**: For hunk-only changes, `GET /w/<name>/api/events` emits `hunks_updated`; the browser gets the affected lanes from `/api/hunks` and updates only those cards and their linked DOCX previews. It preserves scroll, expanded context, and focused or changed inputs. A delivered comment can be archived only if it still matches the unfocused editor and the server conditionally accepts the saved hunk row; this never replaces workspace state from a passive tab. A structural change or an unreadable review emits `reload` and shows the reload banner.
 5. **Ticket 10 Documentation & Context Verification**: Document `{"type": "table", ...}`, Markdown pipe-table parsing, and the full-draft authoring rule in `SKILL.md` and `references/schema.md`, and add test coverage confirming table proposals render cleanly inside `GET /w/<name>/api/context` revision-highlighted previews.
 
 ## User Stories
@@ -66,8 +66,10 @@ Deliver a focused v2 upgrade strictly inside the `co-edit` repository (zero chan
   - `GET /api/live-push/sessions` and `GET /w/<name>/api/live-push/sessions` accept an optional `?refresh=1` query parameter:
     - Default: returns the latest cached snapshot (or performs an immediate probe if no snapshot exists yet).
     - `?refresh=1` (triggered by the demoted subtle refresh icon button): forces an immediate synchronous Hub probe, updates the shared cache, and bumps `sessions_version` if changed.
+  - Both GET and SSE include `sessions_epoch` (unique to the running co-edit server) and `sessions_version`. The browser rejects older refresh responses and accepts a new epoch after a server restart.
 - Extend `GET /w/<name>/api/events` SSE stream:
   - **Initial event**: Immediately emit the current `event: sessions\ndata: <json>\n\n` on connect so the UI does not wait 4 seconds on load.
+  - **Workspace reconciliation**: On connect or reconnect, `event: workspace` supplies the current `structural_fingerprint`, `review_revision`, and `hunk_hashes` so the browser can reconcile changes missed before subscribing or while disconnected.
   - **Session updates**: Whenever `sessions_version` advances, emit `event: sessions\ndata: <json>\n\n`.
   - **Hunk vs. Manifest updates**:
     - Track both a **structural fingerprint** (manifest columns, groups, hunk ID ordering, baseline `.docx` metadata) and **per-hunk content hashes** (`dict[hunk_id, sha256_hex]` computed from each hunk's rendered/normalized payload including `proposal`, `notes`, `round`, `agent_reply`, `reply_history`).
@@ -75,7 +77,7 @@ Deliver a focused v2 upgrade strictly inside the `co-edit` repository (zero chan
       - If structural fingerprint changed (or manifest/hunks temporarily fail to parse cleanly): emit `event: reload\ndata: {"reason": "structure"}\n\n` (triggers the non-intrusive top reload banner).
       - If structure is unchanged and one or more hunk hashes changed: emit `event: hunks_updated\ndata: {"hunk_ids": ["..."], "review_revision": "..."}\n\n`.
 - Add `GET /w/<name>/api/hunks` endpoint:
-  - Accepts `?ids=id1,id2,...` (comma-separated hunk IDs; rejects empty/unknown with `400`/`404`).
+  - Accepts `?ids=id1,id2,...` (comma-separated hunk IDs; rejects empty/unknown with `400`/`404`). An optional `structure` parameter that does not match the current structural fingerprint returns `409`.
   - Renders and returns JSON:
     ```json
     {
@@ -91,12 +93,13 @@ Deliver a focused v2 upgrade strictly inside the `co-edit` repository (zero chan
             "notes": "<rendered inner HTML>",
             "proposal": "<rendered inner HTML>"
           },
-          "status_badge": "..."
+          "status_badge": "...",
+          "preview": {"anchors": ["/body/p[1]"], "proposal_columns": ["proposal"]}
         }
       }
     }
     ```
-  - This allows the browser to patch individual hunk lanes and feedback badges in place without re-rendering or touching the `comment` lane DOM or other hunks.
+  - The browser updates individual hunk lanes, feedback badges, and linked previews inside expanded context without replacing the comment editor or touching other hunks.
 
 ### 3. Strictly Per-Hunk Manual Push (`src/co_edit/live_push.py`, `src/co_edit/server.py`, `src/co_edit/ui_template.py`)
 - **UI**:
@@ -108,15 +111,15 @@ Deliver a focused v2 upgrade strictly inside the `co-edit` repository (zero chan
       - `idle`: no badge (or subtle `未推送`)
       - `waiting`: amber pill `已推送 · 等待 Agent 处理中…` (with pushed timestamp tooltip)
       - `replied`: green-blue pill `Agent 已更新 · 第 N 轮待复核`
-      - `confirmed`: muted green pill `已确认` (when reviewer sets `status = "approved"` after an update)
+      - `confirmed`: muted green pill `已确认` (when the reviewer explicitly acknowledges the current hunk hash). Stale approvals remain visible in `仅未同意` after an update and can be reconfirmed with `确认此版本`.
 - **Server API (`POST /w/<name>/api/live-push/send`)**:
   - Require non-empty `session_id` AND non-empty `hunk_id` (strictly per-hunk; missing/unknown `hunk_id` returns `400`/`404`).
   - Optional `harness` (`omp` or `antigravity`).
   - Format a focused single-hunk Chinese wake message via `format_hunk_push_message(...)` containing:
-    - Workspace title, `workspace_id`, `workspace_dir`, `state.json` path, and the exact target hunk JSON file path (`group_file`).
+    - Workspace title, `workspace_id`, `workspace_dir`, `state.json` path, review revision, and exact target JSON path (`group_file`, or `coedit.json` for an inline hunk).
     - Target hunk `id`, `title`, current `round`, reviewer `status`, selected `choice` (if any), and `comment`.
     - Explicit agent instruction: read the target hunk file, revise **only** hunk `<hunk_id>` (with complete revised paragraphs/tables, never summary placeholders), increment `round` (from `N` to `N+1`), write a concise `agent_reply` (and optionally append to `reply_history`), and save the hunk JSON atomically so `co-edit` hot-patches the browser in place.
-  - On Hub `200 ok`, return `{"ok": true, "hunk_id": "<id>", "pushed_at": "<iso-utc>", "pushed_hunk_hash": "<hash>", "pushed_round": N}`.
+  - On Hub `200 ok`, return `{"ok": true, "hunk_id": "<id>", "pushed_at": "<iso-utc>", "pushed_hunk_hash": "<hash>", "pushed_round": N, "pushed_comment": "..."}`. These values describe the payload delivered, not later disk edits or agent completion.
 
 ### 4. Multi-Round Schema & State Contract (`src/co_edit/workspace.py`, `src/co_edit/server.py`)
 - **`hunks/*.json` optional fields** (backward compatible — all optional):
@@ -135,7 +138,7 @@ Deliver a focused v2 upgrade strictly inside the `co-edit` repository (zero chan
 - **Lifecycle derivation (pure client-side rule from `hunk` + `state.items[id]`)**:
   - If `pushed_at` is absent: `idle`.
   - Else if current `hunk_hash !== pushed_hunk_hash` or `hunk.round > pushed_round`:
-    - If `status === "approved"` or `ack_hunk_hash === current_hunk_hash`: `confirmed`.
+    - If `ack_hunk_hash === current_hunk_hash`: `confirmed`. A carried `approved` status alone is not confirmation. Writeback requires both `approved` and a matching acknowledgment.
     - Else: `replied` (`Agent 已更新 · 第 N 轮待复核`).
   - Else: `waiting` (`已推送 · 等待 Agent 处理中…`).
 
@@ -146,12 +149,11 @@ Deliver a focused v2 upgrade strictly inside the `co-edit` repository (zero chan
 - **In-place hunk hot-patch protection**:
   - On `event: hunks_updated`, fetch `/w/<name>/api/hunks?ids=...`.
   - For each returned hunk:
-    - Replace ONLY the inner HTML of its `source`, `notes`, and `proposal` lane content containers (keeping any expanded `.docx` context wrappers intact if possible, or cleanly preserving other hunks untouched).
+    - Replace only the patchable lane contents and update linked previews in already-open DOCX context, without closing the context or replacing the editor.
     - Update the hunk's `round` badge, `agent_reply` callout box, and collapsible `reply_history` `<details>` inside the `comment` lane header (above the textarea).
-    - **Comment textarea auto-archive rule**:
-      - Check if `textarea !== document.activeElement` AND `textarea.value === item.pushed_comment` AND `item.pushed_comment.trim() !== ""`.
-      - If true: show the archived comment in a collapsible `上轮已推送批注` note above the agent reply, clear `textarea.value = ""`, reset `status` from `revise` back to `pending` (so the reviewer explicitly re-reviews Round N), and auto-save `state.json`.
-      - If false (the user is currently focused in that textarea, or already typed new text different from `pushed_comment`): **do NOT touch `textarea.value` or steal focus**.
+    - **Conditional comment archival**: Only consider a reply whose hash or round differs from the push receipt and whose unfocused textarea still exactly matches the nonblank `pushed_comment`. A patch that races a pending delivery waits for the receipt.
+      - `POST /w/<name>/api/state/archive` compares the displayed hunk hash and the expected saved review fields and receipt against the current values. It atomically clears only that hunk's comment and resets `revise` to `pending`; an already archived match succeeds without writing again, and a stale version or changed saved row is left untouched.
+      - The browser shows `上轮已推送批注` and clears its textarea only on server acceptance and only while the local editor still matches. No passive whole-workspace autosave occurs; focused or newer text is left alone.
     - Apply a brief subtle highlight pulse on the updated hunk card and update the per-hunk badge to `Agent 已更新 · 第 N 轮待复核`.
 
 ### 6. Ticket 10 Documentation & Context Preview Completion (`SKILL.md`, `references/schema.md`, `src/co_edit/workspace.py`)
@@ -175,13 +177,27 @@ All tests remain stdlib `unittest` against public seams (CLI, renderer, live loo
    - Verify `GET /w/<name>/api/live-push/sessions?refresh=1` triggers an immediate Hub probe.
 3. **Per-Hunk Push & Watermark Seam**:
    - Verify rendered HTML has per-hunk push buttons in each `comment` lane and no global top push button.
-   - Verify `POST /w/<name>/api/live-push/send` requires `hunk_id`, rejects unknown `hunk_id` with `404`, formats a single-hunk digest containing the exact hunk JSON path and callback instructions, and returns `hunk_id`, `pushed_at`, `pushed_hunk_hash`, and `pushed_round`.
+   - Verify `POST /w/<name>/api/live-push/send` requires `hunk_id`, rejects unknown `hunk_id` with `404`, and returns receipt fields bound to the single-hunk digest (including its exact JSON path, callback instructions, and delivered comment), even if the review changes during delivery.
    - Verify `POST /w/<name>/api/state` accepts and round-trips optional push watermark fields while remaining backward-compatible with v1 `state.json` files.
 4. **Hot-Patch SSE & `/api/hunks` Seam**:
    - Modify a single hunk in `hunks/main.json` (adding `round: 2`, `agent_reply`, `reply_history`, updated `proposal`): verify `GET /w/<name>/api/events` emits `event: hunks_updated` with only that hunk ID (not `event: reload`), and `GET /w/<name>/api/hunks?ids=<id>` returns updated lane HTML, `hunk_hash`, `round`, `agent_reply`, and `reply_history`.
    - Modify `coedit.json` columns or hunk order: verify `GET /w/<name>/api/events` emits `event: reload`.
+   - Verify conditional per-hunk archival is idempotent, does not overwrite another hunk, and refuses stale versions or changed review fields. Verify the patch payload and DOCX context use the same revised preview.
 5. **Ticket 10 Table Context Preview Seam**:
-   - Verify a `.docx`-backed workspace with a `ProposalTable` hunk returns `.proposal-table` HTML in `GET /w/<name>/api/context` `previews` when adjacent paragraphs are expanded.
+   - Verify `.docx` revision-linked `/api/context` previews return complete `.proposal-table` HTML with cell diffs for both structured and Markdown pipe-table proposals.
+
+## Resolution and Verification
+
+All five v2 tickets and their v1 source tickets are resolved. Final gates passed on implementation commit `966d51727bceb4d11d4c7416a38bed3a2131ac6d`:
+
+| Gate | Result |
+| --- | --- |
+| `uv run python -m unittest` | 61 tests passed in 41.986 s. |
+| `uv run ruff check src tests` | Passed. |
+| `uv run mypy src tests` | Passed (15 files). |
+| `uv run lint-imports` | Both import contracts kept. |
+
+Chromium with an isolated loopback mock Hub verified a selectable configured target awaiting verification, manual target input surviving an explicit refresh, and single-hunk delivery with the exact receipt. Agent replies updated the target card and expanded DOCX linked preview in place. Focused or dirty text survived. Two tabs archived the same matching comment idempotently while an unrelated saved comment and focus survived. A revised card with stale approval reappeared under `仅未同意` with `确认此版本`; explicit reapproval confirmed the new version.
 
 ## Out of Scope
 

@@ -1,7 +1,7 @@
 # 意见推送处理后的异步回调结果与多轮反馈展示
 
 Type: feature
-Status: needs-triage
+Status: resolved
 
 ## 背景与需求
 
@@ -24,3 +24,4 @@ Status: needs-triage
 ## Comments
 
 - 2026-12-11: 用户在审阅康平 10MW 微观选址报告时提出，与 Ticket 07/08/09 一起由后端同步实现。
+- 2026-12-11: 已由 [v2 Ticket 04](../../co-edit-v2/issues/04-sse-hunk-hot-patch-and-multi-round-feedback-ui.md) 解决。SSE 就地更新目标卡片的轮次、回复、历史与 DOCX 联动预览；确认绑定当前 hunk 版本，旧批准不自动生效。Chromium 双标签页验证：仅归档仍与回执匹配的批注，重复归档无副作用，其他已保存意见和编辑焦点不受影响。

@@ -26,3 +26,4 @@ Status: resolved
 ## Comments
 
 - 2026-12-11: 用户在审阅 `sec2-2-1-tbl5` 时明确提出：proposal 栏必须生成修改后的完整表格与完整文字段落，并先在 co-edit 中立项记录。
+- 2026-12-11: [v2 Ticket 05](../../co-edit-v2/issues/05-docs-table-context-preview-and-verification.md) 补全 `SKILL.md` 和 `references/schema.md` 的完整修改稿规则：`proposal` 必须给出可逐项核对的完整段落和表格，摘要说明放入 `notes`。HTTP 回归确认结构化表格与 Markdown 管道表格在 DOCX 修订联动预览中均保留完整表头、数据行与单元格差异。

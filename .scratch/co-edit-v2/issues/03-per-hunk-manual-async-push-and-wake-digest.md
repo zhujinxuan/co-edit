@@ -16,6 +16,5 @@
 
 ## Answer
 
-- Ticket 04 can use `mount.snapshot()` for consistent render and push hashes. After patching `card.dataset.hunkHash` and `card.dataset.round`, call `refreshCardBadges(card)`; `pushLifecycle(card)` derives `idle`, `waiting`, `replied`, or `confirmed`.
-- `pushWatermarks.get(id)?.pushed_comment` is the exact delivered comment, separate from the live textarea. Call `editState()` after an archive/reset to use the same save queue as ordinary edits and push receipts. Reconcile a fast agent update that arrives before the browser receives the delivery receipt.
-- Checks for central verification: `uv run python -m unittest`, `uv run ruff check src tests`, `uv run mypy src tests`, `uv run lint-imports`. Not run in this worker checkout.
+- Push and SSE share the `mount.snapshot()` hunk identity. The browser saves exact receipt watermarks through the ordinary save queue while keeping edits made during delivery. If the agent patches the card before the receipt arrives, comment archival waits for the receipt and uses the conditional per-hunk endpoint, not the ordinary save queue.
+- **Verification:** The loopback tests in [`test_workspace_server.py`](../../../tests/test_workspace_server.py) cover exact inline/file-backed wake paths, receipts bound to the sent digest despite edits during delivery, and failure without a wake if the saved review cannot be read. In Chromium, pushing `alpha` delivered only `alpha` and recorded the exact delivered round and comment; `beta` stayed untouched. A stale approval did not confirm the updated card; explicit reapproval did. The [final gates](../spec.md#resolution-and-verification) passed.

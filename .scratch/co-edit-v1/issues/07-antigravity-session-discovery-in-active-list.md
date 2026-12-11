@@ -1,7 +1,7 @@
 # 活跃会话下拉列表未包含当前 Antigravity 会话
 
 Type: bug
-Status: needs-triage
+Status: resolved
 
 ## 背景与现象
 
@@ -20,3 +20,4 @@ Status: needs-triage
 ## Comments
 
 - 2026-12-11: 用户在审阅康平 10MW 微观选址报告时反馈，按要求记录至 Ticket 后续统一修改。
+- 2026-12-11: 已由 [v2 Ticket 01](../../co-edit-v2/issues/01-antigravity-announce-and-sse-session-subscription.md) 解决。Hub `/sessions` 尚未返回的工作区配置会话仍可选，并标注「待校验，推送时按需验证」。服务端对同一会话和 Hub PID 只主动登记一次；Hub 验证后使用在线条目。模拟 Hub 回归覆盖 PID 变化后重新登记；Chromium 确认待校验条目可见。
