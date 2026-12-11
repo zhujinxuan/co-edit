@@ -199,7 +199,7 @@ GET and SSE include the same `sessions_epoch` (opaque, unique to the running co-
 
 The browser posts `hunk_id`, the displayed `hunk_hash`, and an `expected` object containing `status`, `choice`, `comment`, `pushed_at`, `pushed_hunk_hash`, `pushed_round`, `pushed_comment`, and optionally `ack_hunk_hash`. The comment must be nonblank and exactly equal to `pushed_comment`. Malformed requests return `400`.
 
-`{"ok":true,"archived":true}` means the displayed hunk is current and has changed since the receipt, and the saved review fields and receipt still matched. The server clears only this hunk's comment and resets `revise` to `pending` atomically with respect to normal saves. A stale version or mismatched saved row returns `{"ok":true,"archived":false}` without changing state; other hunks are never replaced by this request.
+`{"ok":true,"archived":true}` means the displayed hunk is current, has changed since the receipt, and the saved row matched either the expected review or its already-archived form with the same receipt. The server clears only this hunk's comment and resets `revise` to `pending` atomically with respect to normal saves. If another tab already archived the same review, the server confirms success without writing again. A stale version or mismatched saved row returns `{"ok":true,"archived":false}` without changing state.
 
 ### Single-hunk wake
 

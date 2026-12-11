@@ -169,11 +169,14 @@ class WorkspaceMount:
                 return False
             state = self._read_state()
             row = state["items"].get(hunk_id)
-            if row is None or any(row.get(key, "") != value for key, value in expected.items()):
+            if row is None:
                 return False
-            row["comment"] = ""
-            if row.get("status") == "revise":
-                row["status"] = "pending"
+            cleared = {"comment": "", "status": "pending" if expected["status"] == "revise" else expected["status"]}
+            if any(row.get(key, "") != value for key, value in expected.items()):
+                # A second tab can reconcile the same receipt without touching the persisted state.
+                archived = {**expected, **cleared}
+                return all(row.get(key, "") == value for key, value in archived.items())
+            row.update(cleared)
             state["updated_at"] = datetime.now(timezone.utc).isoformat()
             atomic_write_json(self.state_path, state)
             return True

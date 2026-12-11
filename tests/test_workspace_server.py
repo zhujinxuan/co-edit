@@ -769,10 +769,17 @@ class WorkspaceServerTests(unittest.TestCase):
 
         self.assertEqual(self.request("POST", state_url, state)[0], 200)
         attempt(True)
-        attempt(False)
         saved = json.loads(self.request("GET", state_url)[2])
         self.assertEqual(saved["items"]["intro"], {**sent, "status": "pending", "comment": ""})
         self.assertEqual(saved["items"]["other"], items["other"])
+        attempt(True)
+        self.assertEqual(json.loads(self.request("GET", state_url)[2]), saved)
+
+        newer = {**saved["items"]["intro"], "pushed_at": "different receipt"}
+        changed = {**saved, "items": {**saved["items"], "intro": newer}}
+        self.assertEqual(self.request("POST", state_url, changed)[0], 200)
+        attempt(False)
+        self.assertEqual(json.loads(self.request("GET", state_url)[2]), changed)
 
     def test_state_get_rejects_malformed_saved_snapshots_and_recovers_after_repair(self) -> None:
         self.start(self.first)
