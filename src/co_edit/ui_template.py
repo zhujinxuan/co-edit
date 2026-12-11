@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
+from dataclasses import dataclass
 from html import escape
+from html.parser import HTMLParser
 
 STYLE = r"""
 :root {
@@ -226,6 +229,24 @@ select, input[type="text"] {
 .panel-content { padding: .65rem; }
 .panel-content p { white-space: pre-wrap; }
 .panel-content p + p { margin-top: .5rem; }
+
+.proposal-figure {
+  margin: .5rem 0;
+  padding: .5rem;
+  border: 1px solid #d9e2ec;
+  border-radius: .34rem;
+  background: #f8fafc;
+}
+.proposal-figure img { display: block; max-width: 100%; height: auto; }
+.proposal-figure figcaption { margin-top: .25rem; color: #4b5f71; font-size: .82rem; }
+.panel[data-col-role="proposal"] :is(del, ins) { padding: .05rem .22rem; border-radius: .2rem; }
+.panel[data-col-role="proposal"] del { background: #fee2e2; color: #991b1b; }
+.panel[data-col-role="proposal"] ins {
+  background: #dcfce7;
+  color: #166534;
+  text-decoration: none;
+  border-bottom: 1px solid #86efac;
+}
 
 .source-location, .source-table caption {
   color: #435665;
@@ -782,25 +803,103 @@ def _paragraphs_html(values: list[str]) -> str:
     return "".join(f"<p>{escape(v)}</p>" for v in values)
 
 
-def render_proposal_body(values: list[str]) -> str:
+_SOURCE_TAGS = frozenset({
+    "b", "blockquote", "br", "caption", "code", "div", "em", "figure", "figcaption", "h1", "h2", "h3", "h4", "h5",
+    "h6", "hr", "i", "li", "ol", "p", "pre", "s", "small", "span", "strong", "sub", "sup", "table", "tbody", "td",
+    "tfoot", "th", "thead", "tr", "u", "ul",
+})
+_SOURCE_VOID_TAGS = frozenset({"br", "hr"})
+_DIFF_TAG = re.compile(r"&lt;(/?(?:del|ins))&gt;")
+
+
+class _SourceMarkup(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+        self.open_tags: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in _SOURCE_TAGS:
+            self.parts.append(f"<{tag}>")
+            if tag not in _SOURCE_VOID_TAGS:
+                self.open_tags.append(tag)
+        else:
+            self.parts.append(escape(self.get_starttag_text() or ""))
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        if tag in _SOURCE_TAGS:
+            self.handle_endtag(tag)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in _SOURCE_VOID_TAGS:
+            return
+        if tag not in _SOURCE_TAGS or tag not in self.open_tags:
+            self.parts.append(escape(f"</{tag}>"))
+            return
+        while self.open_tags:
+            current = self.open_tags.pop()
+            self.parts.append(f"</{current}>")
+            if current == tag:
+                break
+
+    def handle_data(self, data: str) -> None:
+        self.parts.append(escape(data))
+
+
+def sanitize_source_html(value: str) -> str:
+    """Render inline source formatting without active tags or attributes."""
+    parser = _SourceMarkup()
+    try:
+        parser.feed(value)
+        parser.close()
+    except AssertionError:
+        # HTMLParser asserts on unrecognized marked sections.
+        return escape(value)
+    parser.parts.extend(f"</{tag}>" for tag in reversed(parser.open_tags))
+    return "".join(parser.parts)
+
+
+@dataclass(frozen=True)
+class ProposalFigure:
+    """A proposal image with a URL already resolved by the workspace loader."""
+
+    src: str
+    caption: str = ""
+    alt: str = ""
+
+
+def _diff_paragraph(value: str) -> str:
+    content = _DIFF_TAG.sub(r"<\1>", escape(value))
+    return f"<p>{content}</p>"
+
+
+def render_proposal_body(values: list[str | ProposalFigure]) -> str:
     if not values:
         return '<p class="review-meta">本栏暂无内容。</p>'
     wording, pending = [], []
     for value in values:
+        if isinstance(value, ProposalFigure):
+            caption = f"<figcaption>{escape(value.caption)}</figcaption>" if value.caption else ""
+            wording.append(
+                f'<figure class="proposal-figure"><img src="{escape(value.src)}" alt="{escape(value.alt)}"'
+                f' loading="lazy">{caption}</figure>'
+            )
+            continue
         label, closed, _ = value.partition("】")
         if closed and label.startswith("【") and ("不入正文" in label or label.startswith("【待")):
-            pending.append(value)
+            pending.append(_diff_paragraph(value))
         else:
-            wording.append(value)
+            wording.append(_diff_paragraph(value))
     html_out = (
-        f'<div class="proposal-text">{_paragraphs_html(wording)}</div>'
+        f'<div class="proposal-text">{"".join(wording)}</div>'
         if wording
         else '<p class="review-meta">本处暂不提供替换文字。</p>'
     )
     if pending:
         html_out += (
             '<aside class="editor-note"><h4>待核提示（不入正文）</h4>'
-            f'{_paragraphs_html(pending)}</aside>'
+            f'{"".join(pending)}</aside>'
         )
     return html_out
 
@@ -979,7 +1078,7 @@ def render_page(
             "server_mode": server_mode,
         },
         ensure_ascii=False,
-    )
+    ).replace("<", "\\u003c")
 
     source_meta = (
         f"源文档：{escape(source_name)} ｜ SHA-256：<code>{escape(source_sha[:16])}…</code>"

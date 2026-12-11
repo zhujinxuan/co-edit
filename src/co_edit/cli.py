@@ -17,14 +17,25 @@ import time
 import urllib.error
 import urllib.request
 import webbrowser
+from base64 import b64encode
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
+from .assets import normalize_asset_mounts, resolve_asset_reference, static_asset_url
 from .docx_source import WordSource
-from .ui_template import _paragraphs_html, render_page
+from .ui_template import ProposalFigure, _paragraphs_html, render_page, sanitize_source_html
+
+_FIGURE_MIMES = {
+    ".gif": "image/gif",
+    ".jpeg": "image/jpeg",
+    ".jpg": "image/jpeg",
+    ".png": "image/png",
+    ".svg": "image/svg+xml",
+    ".webp": "image/webp",
+}
 
 
 def _read_json(path: Path):
@@ -78,6 +89,8 @@ def load_workspace(
     *,
     assets_dir: Path | None,
     assets_url_prefix: str = "assets",
+    mounts_url_prefix: str = "/mounts",
+    output_dir: Path | None = None,
     inline_assets: bool = False,
     server_mode: bool = False,
     default_session_id: str = "",
@@ -105,6 +118,46 @@ def load_workspace(
     workspace_id = str(manifest.get("workspace_id") or workspace_dir.name)
     title = str(manifest.get("title") or workspace_id)
     intro = str(manifest.get("intro") or "")
+    asset_mounts = normalize_asset_mounts(workspace_dir, manifest.get("asset_mounts"))
+    local_assets_dir = assets_dir if assets_dir is not None else workspace_dir / "assets"
+    static_dir = output_dir if output_dir is not None else workspace_dir
+
+    def proposal_blocks(value: object, where: str) -> list[str | ProposalFigure]:
+        if isinstance(value, str):
+            return [value]
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise ValueError(f"{where} must be text or a list of paragraphs and figures")
+
+        blocks: list[str | ProposalFigure] = []
+        for index, block in enumerate(value):
+            if isinstance(block, str):
+                blocks.append(block)
+                continue
+            at = f"{where}[{index}]"
+            if not isinstance(block, dict) or block.get("type") != "figure":
+                raise ValueError(f"{at} must be a paragraph or a figure block")
+            src, alt, caption = block.get("src"), block.get("alt", ""), block.get("caption", "")
+            if not isinstance(src, str):
+                raise ValueError(f"{at}.src must be an assets/<file> or mounts/<alias>/<file> reference")
+            if not isinstance(alt, str) or not isinstance(caption, str):
+                raise ValueError(f"{at}.alt and {at}.caption must be text")
+            target = resolve_asset_reference(src, assets_dir=local_assets_dir, asset_mounts=asset_mounts)
+            mime = _FIGURE_MIMES.get(target.suffix.lower()) if target is not None else None
+            if target is None or mime is None:
+                raise ValueError(f"{at}.src does not resolve to a supported image: {src!r}")
+            if inline_assets:
+                encoded = b64encode(target.read_bytes()).decode("ascii")
+                url = f"data:{mime};base64,{encoded}"
+            elif server_mode:
+                namespace, _, tail = src.partition("/")
+                prefix = assets_url_prefix if namespace == "assets" else mounts_url_prefix
+                url = f"{prefix.rstrip('/')}/{quote(tail)}"
+            else:
+                url = static_asset_url(target, static_dir)
+            blocks.append(ProposalFigure(src=url, alt=alt, caption=caption))
+        return blocks
 
     baseline_raw = manifest.get("baseline_docx") or ""
     source_name = ""
@@ -120,8 +173,8 @@ def load_workspace(
         source_sha = _sha256_file(docx_path)
         word_source = WordSource(
             docx_path,
-            assets_dir=assets_dir if assets_dir is not None else workspace_dir / "assets",
-            assets_url_prefix=assets_url_prefix,
+            assets_dir=local_assets_dir,
+            assets_url_prefix=assets_url_prefix if server_mode else static_asset_url(local_assets_dir, static_dir),
             inline_assets=inline_assets,
         )
 
@@ -171,19 +224,18 @@ def load_workspace(
                 elif isinstance(src_val, str):
                     source_parts.append(f'<blockquote class="source-quote">{_paragraphs_html([src_val])}</blockquote>')
             if row.get("source_html"):
-                source_parts.append(str(row["source_html"]))
+                source_parts.append(sanitize_source_html(str(row["source_html"])))
             source_html = "".join(source_parts) or '<p class="review-meta">（无原文内容）</p>'
 
             # Normalize proposals: dict (multi-scheme) or list (single proposal)
-            proposals: dict[str, list[str]] = {}
+            proposals: dict[str, list[str | ProposalFigure]] = {}
             if isinstance(row.get("proposals"), dict):
                 for k, v in row["proposals"].items():
                     if k not in all_proposal_keys:
                         all_proposal_keys.append(k)
-                    proposals[k] = [v] if isinstance(v, str) else list(v or [])
+                    proposals[k] = proposal_blocks(v, f"{where}.proposals[{k!r}]")
             elif "proposal" in row:
-                v = row["proposal"]
-                proposals["proposal"] = [v] if isinstance(v, str) else list(v or [])
+                proposals["proposal"] = proposal_blocks(row["proposal"], f"{where}.proposal")
 
             anchor_metadata = {key: row[key] for key in ("para_id", "anchor_meta") if key in row}
             if anchor_metadata:
@@ -232,6 +284,7 @@ def load_workspace(
         "source_sha256": source_sha,
         "review_revision": review_revision,
         "columns": columns,
+        "asset_mounts": asset_mounts,
         "hunk_titles": {h["id"]: h["title"] for g in loaded_groups for h in g["hunks"]},
         "hunk_anchor_metadata": hunk_anchor_metadata,
     }
@@ -405,16 +458,26 @@ def run_server(workspace_dir: Path, port: int, default_session_id: str, open_bro
                     self._send_json(500, {"ok": False, "error": str(exc)})
                 return
 
-            if path.startswith("/assets/"):
-                rel = path[len("/assets/"):]
-                target = (assets_dir / rel).resolve()
-                if assets_dir.resolve() not in target.parents or not target.is_file():
+            if path.startswith(("/assets/", "/mounts/")):
+                try:
+                    reference = unquote(path[1:], errors="strict")
+                    manifest_path = workspace_dir / "coedit.json"
+                    mounts = {}
+                    if reference.startswith("mounts/") and manifest_path.is_file():
+                        mounts = normalize_asset_mounts(workspace_dir, _read_json(manifest_path).get("asset_mounts"))
+                    target = resolve_asset_reference(reference, assets_dir=assets_dir, asset_mounts=mounts)
+                    if target is None:
+                        self.send_error(HTTPStatus.NOT_FOUND)
+                        return
+                    raw = target.read_bytes()
+                except (OSError, RuntimeError, ValueError):
                     self.send_error(HTTPStatus.NOT_FOUND)
                     return
-                ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-                raw = target.read_bytes()
+                ctype = _FIGURE_MIMES.get(target.suffix.lower()) or mimetypes.guess_type(target.name)[0]
                 self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Type", ctype or "application/octet-stream")
+                self.send_header("Content-Security-Policy", "sandbox; default-src 'none'")
+                self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
@@ -569,15 +632,10 @@ def cmd_render(args: argparse.Namespace) -> None:
     ws = Path(args.workspace).resolve()
     out_path = Path(args.out).resolve() if args.out else (ws / "review.html")
     assets_dir = ws / "assets"
-    try:
-        assets_url_prefix = quote(Path(os.path.relpath(assets_dir, out_path.parent)).as_posix())
-    except ValueError:
-        # On Windows a relative URL is impossible across drive letters.
-        assets_url_prefix = assets_dir.as_uri()
     html, meta = load_workspace(
         ws,
         assets_dir=assets_dir,
-        assets_url_prefix=assets_url_prefix,
+        output_dir=out_path.parent,
         inline_assets=args.inline_assets,
         server_mode=False,
     )
