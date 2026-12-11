@@ -245,11 +245,14 @@ class WorkspaceServerTests(unittest.TestCase):
         })
         self.start(f"north={self.first}", f"south={self.second}")
         self.assertEqual(self.request("GET", "/w/north/")[0], 500)
-        north, south = self.events("north"), self.events("south")
-        write_json(self.second / "sections/revisions.json", [{"id": "intro", "source": "Foreign edit"}])
-        self.expect_reload(south)
+        self.assertEqual(self.request("GET", "/w/north/api/hunks?ids=intro")[0], 500)
+        north = self.events("north", initial_workspace=False)
+        self.expect_reload(north)
+        south = self.events("south")
+        atomic_write_json(self.second / "sections/revisions.json", [{"id": "intro", "proposal": "Foreign edit"}])
+        self.assertEqual(self.expect_event(south, "hunks_updated")["hunk_ids"], ["intro"])
         self.assertEqual(self.event_frame(north), b": keep-alive\n")
-        write_json(self.first / "sections/revisions.json", [{"id": "intro", "source": "Local edit"}])
+        atomic_write_json(self.first / "sections/revisions.json", [{"id": "intro", "proposal": "Local edit"}])
         self.expect_reload(north)
 
     def test_cli_rejects_invalid_and_duplicate_workspace_names(self) -> None:
@@ -310,7 +313,10 @@ class WorkspaceServerTests(unittest.TestCase):
         self.start(f"north={self.first}", f"south={self.second}")
         _, _, body = self.request("GET", "/w/north/")
         sources = [attrs.get("src") for attrs in ReviewMarkup(body.decode()).attributes("img")]
-        self.assertEqual(sources, ["/w/north/assets/local%20%23.png", "/w/north/mounts/charts/plot.svg"])
+        self.assertEqual(
+            [src.split("?")[0] for src in sources if src],
+            ["/w/north/assets/local%20%23.png", "/w/north/mounts/charts/plot.svg"],
+        )
         self.assertEqual(self.request("GET", sources[0] or "")[2], PNG)
         self.assertEqual(self.request("GET", "/w/south/assets/local%20%23.png")[2], b"other file")
         status, headers, body = self.request("GET", "/w/north/mounts/charts/plot.svg")
@@ -324,6 +330,41 @@ class WorkspaceServerTests(unittest.TestCase):
                      "mounts/charts/missing.svg", "assets/missing.png"):
             self.assertEqual(self.request("GET", f"/w/north/{path}")[0], 404, path)
         self.assertEqual(self.request("POST", "/w/north/mounts/charts/plot.svg", {})[0], 404)
+
+    def test_figure_bytes_invalidate_only_referencing_hunks_without_a_page_reload(self) -> None:
+        assets = self.first / "assets"
+        assets.mkdir()
+        plot = assets / "plot.svg"
+        initial = b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'
+        revised = initial.replace(b'width="1"', b'width="2"')
+        plot.write_bytes(initial)
+        write_json(self.first / "sections/revisions.json", [
+            {"id": "intro", "proposal": [{"type": "figure", "src": "assets/plot.svg"}]},
+            {"id": "unrelated", "proposal": "No figure"},
+        ])
+        self.start(self.first)
+        stream = self.events("review", initial_workspace=False)
+        before = self.expect_event(stream, "workspace")
+
+        replacement = plot.with_suffix(".tmp")
+        replacement.write_bytes(revised)
+        replacement.replace(plot)
+        updated = self.expect_event(stream, "hunks_updated")
+        self.assertEqual(updated["hunk_ids"], ["intro"])
+        self.assertNotEqual(updated["review_revision"], before["review_revision"])
+        patch_url = f"/w/review/api/hunks?ids=intro&structure={before['structural_fingerprint']}"
+        status, _, raw = self.request("GET", patch_url)
+        self.assertEqual(status, 200)
+        patch = json.loads(raw)["hunks"]["intro"]
+        self.assertNotEqual(patch["hunk_hash"], before["hunk_hashes"]["intro"])
+        image_url = ReviewMarkup(patch["lanes"]["proposal"]).attributes("img")[0]["src"] or ""
+        self.assertEqual(self.request("GET", image_url)[2], revised)
+
+        status, _, page = self.request("GET", "/w/review/")
+        self.assertEqual(status, 200)
+        markup = ReviewMarkup(page.decode())
+        self.assertEqual(markup.attributes("img")[0]["src"], image_url)
+        self.assertEqual(markup.attributes("article")[0]["data-hunk-hash"], patch["hunk_hash"])
 
     def test_asset_symlinks_cannot_escape_either_root(self) -> None:
         assets = self.first / "assets"
@@ -437,12 +478,18 @@ class WorkspaceServerTests(unittest.TestCase):
             }):
                 self.start(self.first)
                 status, _, body = self.request("GET", route)
-        self.assertEqual((status, json.loads(body)), (200, {"hub_online": False, "hub_pid": None, "sessions": []}))
+        initial = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertTrue(initial["sessions_epoch"])
+        self.assertEqual(initial, {
+            "hub_online": False, "hub_pid": None, "sessions": [],
+            "sessions_epoch": initial["sessions_epoch"], "sessions_version": 1,
+        })
 
         responses = {"/healthz": (200, {"ok": True, "service": "other-service"})}
         requests = self.start_hub(responses)
         status, _, body = self.request("GET", f"{route}?refresh=1")
-        self.assertEqual((status, json.loads(body)), (200, {"hub_online": False, "hub_pid": None, "sessions": []}))
+        self.assertEqual((status, json.loads(body)), (200, initial))
         self.assertEqual(requests.get_nowait(), ("/healthz", None, None))
         responses["/healthz"] = (200, {"ok": True, "service": "live-push-hub"})
         status, _, body = self.request("GET", f"{route}?refresh=1")
@@ -687,6 +734,44 @@ class WorkspaceServerTests(unittest.TestCase):
                 invalid = {**schema, "items": {"intro": {**row, field: bad_value}}}
                 self.assertEqual(self.request("POST", state_url, invalid)[0], 400)
         self.assertEqual(json.loads(self.request("GET", state_url)[2]), payload)
+
+    def test_passive_archive_compares_one_receipt_without_replacing_other_state(self) -> None:
+        revisions = self.first / "sections/revisions.json"
+        self.start(self.first)
+        state_url = "/w/review/api/state"
+        archive_url = state_url + "/archive"
+        hunk_url = "/w/review/api/hunks?ids=intro"
+        original = json.loads(self.request("GET", hunk_url)[2])["hunks"]["intro"]
+        sent = {
+            "status": "revise", "choice": "proposal", "comment": "Exact sent comment",
+            "pushed_at": "2026-12-11T09:00:00Z", "pushed_hunk_hash": original["hunk_hash"],
+            "pushed_round": original["round"], "pushed_comment": "Exact sent comment",
+        }
+        state = {"schema": "coedit-state/v1", "items": {"intro": sent, "other": {"comment": "New in another tab"}}}
+        self.assertEqual(self.request("POST", state_url, state)[0], 200)
+        archive = {"hunk_id": "intro", "hunk_hash": original["hunk_hash"], "expected": sent}
+
+        def attempt(archived: bool) -> None:
+            status, _, body = self.request("POST", archive_url, archive)
+            self.assertEqual((status, json.loads(body)["archived"]), (200, archived))
+
+        attempt(False)
+        atomic_write_json(revisions, [{"id": "intro", "proposal": "Revised", "round": 2}])
+        attempt(False)
+        archive["hunk_hash"] = json.loads(self.request("GET", hunk_url)[2])["hunks"]["intro"]["hunk_hash"]
+        for newer in ({"comment": "Fresh draft"}, {"choice": "__keep_source__"}, {"pushed_at": "new receipt"}):
+            with self.subTest(newer=newer):
+                changed = {**state, "items": {**state["items"], "intro": {**sent, **newer}}}
+                self.assertEqual(self.request("POST", state_url, changed)[0], 200)
+                attempt(False)
+                self.assertEqual(json.loads(self.request("GET", state_url)[2]), changed)
+
+        self.assertEqual(self.request("POST", state_url, state)[0], 200)
+        attempt(True)
+        attempt(False)
+        saved = json.loads(self.request("GET", state_url)[2])
+        self.assertEqual(saved["items"]["intro"], {**sent, "status": "pending", "comment": ""})
+        self.assertEqual(saved["items"]["other"], state["items"]["other"])
 
     def test_state_get_rejects_malformed_saved_snapshots_and_recovers_after_repair(self) -> None:
         self.start(self.first)

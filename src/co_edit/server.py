@@ -15,6 +15,7 @@ from threading import Event, Lock, Thread
 from time import monotonic
 from typing import Any
 from urllib.parse import parse_qs, unquote, unquote_plus
+from uuid import uuid4
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
 
@@ -23,29 +24,41 @@ from .assets import normalize_asset_mounts, resolve_asset_reference
 from .ui_template import render_launcher
 from .workspace import (
     DEFAULT_CONTEXT_COUNT,
+    FileStamp,
     WorkspaceSnapshot,
     atomic_write_json,
     checked_workspace_slug,
     configured_session_id,
+    file_stamp,
     group_file_path,
-    load_context,
-    load_workspace,
     load_workspace_snapshot,
     manifest_path,
     manifest_workspace_slug,
     read_json,
     read_manifest,
+    render_workspace,
     workspace_groups,
 )
 
 _STATE_SCHEMA = "coedit-state/v1"
 _MAX_CONTEXT_COUNT = 20
-_WORKSPACE_READ_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, BadZipFile, ParseError)
+_WORKSPACE_READ_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, BadZipFile, ParseError, RuntimeError)
 
 
 _STATE_TEXT_FIELDS = (
     "status", "choice", "comment", "pushed_at", "pushed_hunk_hash", "pushed_comment", "ack_hunk_hash",
 )
+
+_ARCHIVE_TEXT_FIELDS = ("status", "choice", "comment", "pushed_at", "pushed_hunk_hash", "pushed_comment")
+_InputStamps = tuple[tuple[FileStamp, ...], tuple[FileStamp | None, ...]]
+
+
+@dataclass(frozen=True)
+class _ReviewVersion:
+    inputs: _InputStamps
+    snapshot: WorkspaceSnapshot | None
+    event: dict
+    error: str = ""
 
 
 def _valid_state(payload: object) -> bool:
@@ -60,13 +73,16 @@ def _valid_state(payload: object) -> bool:
     )
 
 
-@dataclass(frozen=True)
+@dataclass
 class WorkspaceMount:
     """One URL namespace and its corresponding on-disk draft."""
 
     name: str
     directory: Path
     _state_lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
+    _snapshot_lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
+    _review: _ReviewVersion | None = field(default=None, init=False, repr=False, compare=False)
+    _figure_refs: tuple[str, ...] = field(default=(), init=False, repr=False, compare=False)
 
     @property
     def url_prefix(self) -> str:
@@ -83,35 +99,58 @@ class WorkspaceMount:
     def render(
         self, default_session_id: str = "", *, session_rows: list[dict[str, str]] | None = None,
     ) -> tuple[str, dict]:
-        return load_workspace(
-            self.directory,
-            assets_dir=self.assets_dir,
-            assets_url_prefix=f"{self.url_prefix}/assets",
-            mounts_url_prefix=f"{self.url_prefix}/mounts",
-            server_mode=True,
-            default_session_id=default_session_id,
-            session_rows=session_rows,
-            workspace_name=self.name,
-            url_prefix=self.url_prefix,
+        return render_workspace(
+            self.snapshot(), self.directory, server_mode=True, default_session_id=default_session_id,
+            session_rows=session_rows, url_prefix=self.url_prefix,
         )
 
     def snapshot(self) -> WorkspaceSnapshot:
-        return load_workspace_snapshot(
-            self.directory,
-            assets_dir=self.assets_dir,
-            assets_url_prefix=f"{self.url_prefix}/assets",
-            mounts_url_prefix=f"{self.url_prefix}/mounts",
-            server_mode=True,
-            workspace_name=self.name,
-        )
+        version = self._review_version()
+        if version.snapshot is None:
+            raise ValueError(version.error)
+        return version.snapshot
+
+    def _review_version(self) -> _ReviewVersion:
+        with self._snapshot_lock:
+            inputs = self._input_stamps()
+            if self._review is not None and self._review.inputs == inputs:
+                return self._review
+            figure_inputs: dict[str, FileStamp | None] = {}
+            try:
+                snapshot = load_workspace_snapshot(
+                    self.directory,
+                    assets_dir=self.assets_dir,
+                    assets_url_prefix=f"{self.url_prefix}/assets",
+                    mounts_url_prefix=f"{self.url_prefix}/mounts",
+                    server_mode=True,
+                    workspace_name=self.name,
+                    figure_inputs=figure_inputs,
+                )
+            except _WORKSPACE_READ_ERRORS as exc:
+                version = _ReviewVersion((inputs[0], tuple(figure_inputs.values())), None, {}, str(exc))
+            else:
+                event = {
+                    "review_revision": snapshot.review_revision,
+                    "structural_fingerprint": snapshot.structural_fingerprint,
+                    "hunk_hashes": snapshot.hunk_hashes,
+                }
+                version = _ReviewVersion((inputs[0], tuple(figure_inputs.values())), snapshot, event)
+            # The parser recorded each figure before reading its bytes. A later request will
+            # miss this cache if a file changed during the load, including a newly discovered figure.
+            self._figure_refs = tuple(figure_inputs)
+            self._review = version
+            return version
 
     def read_state(self) -> dict:
         # On Windows the destination cannot be replaced while our own reader has it open.
         with self._state_lock:
-            try:
-                state = read_json(self.state_path)
-            except FileNotFoundError:
-                return {"schema": _STATE_SCHEMA, "items": {}}
+            return self._read_state()
+
+    def _read_state(self) -> dict:
+        try:
+            state = read_json(self.state_path)
+        except FileNotFoundError:
+            return {"schema": _STATE_SCHEMA, "items": {}}
         if not _valid_state(state):
             raise ValueError("state.json must contain coedit-state/v1 review items")
         return state
@@ -120,10 +159,30 @@ class WorkspaceMount:
         with self._state_lock:
             atomic_write_json(self.state_path, payload)
 
-    def revision_files(self) -> tuple[tuple[Path, int, int, int], ...]:
+    def _archive_comment(self, hunk_id: str, hunk_hash: str, expected: dict) -> bool:
+        with self._state_lock:
+            hunk = self.snapshot().hunks.get(hunk_id)
+            if (hunk is None or hunk["hunk_hash"] != hunk_hash
+                    or (hunk_hash == expected["pushed_hunk_hash"] and hunk["round"] <= expected["pushed_round"])):
+                return False
+            state = self._read_state()
+            row = state["items"].get(hunk_id)
+            if row is None or any(row.get(key, "") != value for key, value in expected.items()):
+                return False
+            row["comment"] = ""
+            if row.get("status") == "revise":
+                row["status"] = "pending"
+            state["updated_at"] = datetime.now(timezone.utc).isoformat()
+            atomic_write_json(self.state_path, state)
+            return True
+
+    def _input_stamps(self) -> _InputStamps:
         paths = {manifest_path(self.directory)}
+        mounts: dict[str, Path] = {}
         try:
             manifest = read_manifest(self.directory)
+            if self._figure_refs:
+                mounts = normalize_asset_mounts(self.directory, manifest.get("asset_mounts"))
             for key in ("baseline_docx", "history_file"):
                 if isinstance(name := manifest.get(key), str) and name:
                     paths.add(self.directory / name)
@@ -134,34 +193,19 @@ class WorkspaceMount:
                     continue
                 if path is not None:
                     paths.add(path)
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, AttributeError, RuntimeError):
             # The manifest itself is still tracked while an editor is replacing or fixing it.
             pass
-        fingerprint = []
-        for path in sorted(paths):
-            if path.name == "state.json" or path.name.endswith((".tmp", ".tmp.json")):
-                continue
-            try:
-                info = path.stat()
-            except OSError:
-                continue
-            fingerprint.append((path, info.st_mtime_ns, info.st_ctime_ns, info.st_size))
-        return tuple(fingerprint)
-
-
-@dataclass(frozen=True)
-class _ReviewVersion:
-    review_revision: str
-    structural_fingerprint: str
-    hunk_hashes: dict[str, str]
-
-    @classmethod
-    def read(cls, mount: WorkspaceMount) -> _ReviewVersion | None:
-        try:
-            snapshot = mount.snapshot()
-        except _WORKSPACE_READ_ERRORS:
-            return None
-        return cls(snapshot.review_revision, snapshot.structural_fingerprint, snapshot.hunk_hashes)
+        files = tuple(
+            stamp for path in sorted(paths)
+            if path.name != "state.json" and not path.name.endswith((".tmp", ".tmp.json"))
+            and (stamp := file_stamp(path)) is not None
+        )
+        figures = tuple(
+            file_stamp(resolve_asset_reference(ref, assets_dir=self.assets_dir, asset_mounts=mounts))
+            for ref in self._figure_refs
+        )
+        return files, figures
 
 
 def _mount_workspaces(workspaces: Sequence[str | Path]) -> dict[str, WorkspaceMount]:
@@ -205,6 +249,7 @@ class WorkspaceServer(ThreadingHTTPServer):
         self._sessions_lock = Lock()
         self._session_probe_lock = Lock()
         self._sessions: tuple[int, dict] | None = None
+        self._sessions_epoch = uuid4().hex
         self._announced_keys: set[tuple[str, int]] = set()
         super().__init__(("127.0.0.1", port), WorkspaceRequestHandler)
         self._session_poller = Thread(
@@ -230,6 +275,9 @@ class WorkspaceServer(ThreadingHTTPServer):
                     current = (1 if current is None else current[0] + 1, snapshot)
                     self._sessions = current
                 return current
+
+    def _session_payload(self, version: int, snapshot: dict) -> dict:
+        return {**snapshot, "sessions_epoch": self._sessions_epoch, "sessions_version": version}
 
     def _poll_sessions(self, interval: float) -> None:
         refresh = False
@@ -389,10 +437,7 @@ class WorkspaceRequestHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": str(exc)})
             return
         try:
-            context = load_context(
-                mount.directory, assets_dir=mount.assets_dir, url_prefix=mount.url_prefix,
-                direction=direction, anchor_index=anchor_index, count=count,
-            )
+            context = mount.snapshot().context_window(direction, anchor_index, count)
         except IndexError as exc:
             self._send_json(400, {"ok": False, "error": str(exc)})
         except (OSError, ValueError, KeyError, TypeError, BadZipFile, ParseError) as exc:
@@ -445,36 +490,34 @@ class WorkspaceRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
             self.wfile.write(b": connected\n\n")
-            self._send_event("sessions", snapshot)
-            fingerprint = mount.revision_files()
-            review = _ReviewVersion.read(mount)
+            self._send_event("sessions", self.server._session_payload(sessions_version, snapshot))
+            review = mount._review_version()
             # Every connection, including a reconnect, reconciles with the page's rendered hashes.
-            if review is None:
+            if review.snapshot is None:
                 self._send_event("reload", reload_payload)
             else:
-                self._send_event("workspace", vars(review))
+                self._send_event("workspace", review.event)
             last_send = monotonic()
             while not self.server.stopping.wait(0.25):
-                current = mount.revision_files()
                 now = monotonic()
                 version, snapshot = self.server.session_snapshot()
                 if version != sessions_version:
-                    self._send_event("sessions", snapshot)
+                    self._send_event("sessions", self.server._session_payload(version, snapshot))
                     sessions_version = version
                     last_send = now
-                if current != fingerprint:
-                    fingerprint = current
-                    updated = _ReviewVersion.read(mount)
-                    if (updated is None or review is None
-                            or updated.structural_fingerprint != review.structural_fingerprint):
+                updated = mount._review_version()
+                if updated is not review:
+                    if (updated.snapshot is None or review.snapshot is None
+                            or updated.snapshot.structural_fingerprint != review.snapshot.structural_fingerprint):
                         self._send_event("reload", reload_payload)
                         last_send = now
                     else:
-                        changed = [hunk_id for hunk_id, hunk_hash in updated.hunk_hashes.items()
-                                   if review.hunk_hashes.get(hunk_id) != hunk_hash]
+                        previous_hashes = review.event["hunk_hashes"]
+                        changed = [hunk_id for hunk_id, hunk_hash in updated.event["hunk_hashes"].items()
+                                   if previous_hashes.get(hunk_id) != hunk_hash]
                         if changed:
                             self._send_event("hunks_updated", {
-                                "hunk_ids": changed, "review_revision": updated.review_revision,
+                                "hunk_ids": changed, "review_revision": updated.snapshot.review_revision,
                             })
                             last_send = now
                     review = updated
@@ -487,8 +530,8 @@ class WorkspaceRequestHandler(BaseHTTPRequestHandler):
 
     def _send_sessions(self) -> None:
         refresh = parse_qs(self.path.partition("?")[2]).get("refresh") == ["1"]
-        _, snapshot = self.server.session_snapshot(refresh=refresh)
-        self._send_json(200, snapshot)
+        version, snapshot = self.server.session_snapshot(refresh=refresh)
+        self._send_json(200, self.server._session_payload(version, snapshot))
 
     def do_GET(self) -> None:
         if not self._local_request():
@@ -569,6 +612,27 @@ class WorkspaceRequestHandler(BaseHTTPRequestHandler):
         else:
             self._send_json(200, {"ok": True, "path": str(mount.state_path)})
 
+    def _archive_review_comment(self, mount: WorkspaceMount, payload: dict) -> None:
+        hunk_id, hunk_hash, expected = payload.get("hunk_id"), payload.get("hunk_hash"), payload.get("expected")
+        if (not isinstance(hunk_id, str) or not hunk_id.strip()
+                or not isinstance(hunk_hash, str) or not hunk_hash
+                or not isinstance(expected, dict)
+                or any(not isinstance(expected.get(key), str) for key in _ARCHIVE_TEXT_FIELDS)
+                or not isinstance(expected.get("ack_hunk_hash", ""), str)
+                or type(expected.get("pushed_round")) is not int
+                or not expected["pushed_at"] or not expected["pushed_hunk_hash"]
+                or not expected["comment"].strip() or expected["comment"] != expected["pushed_comment"]):
+            self._send_json(400, {"ok": False, "error": "expected a hunk version and matching pushed review"})
+            return
+        fields = {key: expected[key] for key in (*_ARCHIVE_TEXT_FIELDS, "pushed_round")}
+        fields["ack_hunk_hash"] = expected.get("ack_hunk_hash", "")
+        try:
+            archived = mount._archive_comment(hunk_id, hunk_hash, fields)
+        except (OSError, ValueError, RecursionError) as exc:
+            self._send_json(500, {"ok": False, "error": str(exc)})
+        else:
+            self._send_json(200, {"ok": True, "archived": archived})
+
     def _send_review(self, mount: WorkspaceMount, payload: dict) -> None:
         session_id = payload.get("session_id")
         if not isinstance(session_id, str) or not session_id.strip():
@@ -613,12 +677,14 @@ class WorkspaceRequestHandler(BaseHTTPRequestHandler):
         if not self._local_request():
             return
         mount, route = self._workspace_route(self.path.partition("?")[0])
-        if mount is None or route not in ("api/state", "api/live-push/send"):
+        if mount is None or route not in ("api/state", "api/state/archive", "api/live-push/send"):
             self.send_error(404)
             return
         payload = self._read_payload()
         if payload is not None:
             if route == "api/state":
                 self._save_state(mount, payload)
+            elif route == "api/state/archive":
+                self._archive_review_comment(mount, payload)
             else:
                 self._send_review(mount, payload)

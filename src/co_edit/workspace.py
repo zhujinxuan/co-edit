@@ -28,6 +28,19 @@ from .ui_template import (
 
 DEFAULT_CONTEXT_COUNT = 3
 
+FileStamp = tuple[Path, int, int, int, int]
+
+
+def file_stamp(path: Path | None) -> FileStamp | None:
+    if path is None:
+        return None
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return (path, info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino)
+
+
 _UNSAFE_SLUG_CHARS = re.compile(r"[^a-zA-Z0-9_-]+")
 _FIGURE_MIMES = {
     ".gif": "image/gif",
@@ -59,6 +72,25 @@ class WorkspaceSnapshot:
     asset_mounts: dict[str, Path]
     hunk_anchor_metadata: dict[str, dict]
     default_session_id: str
+    word_source: WordSource | None
+    context_links: dict[int, list[str]]
+
+    def context_window(self, direction: str, anchor_index: int, count: int) -> dict:
+        if self.word_source is None:
+            return {"elements": [], "has_more": False, "previews": {}}
+        elements, has_more = self.word_source.context_window(direction, anchor_index, count)
+        previews = {}
+        for element in elements:
+            element["revisions"] = self.context_links.get(element["body_index"], [])
+            for hunk_id in element["revisions"]:
+                if hunk_id not in previews:
+                    patch = self.hunk_payload(hunk_id)
+                    preview = patch["preview"]
+                    previews[hunk_id] = {
+                        "anchors": preview["anchors"],
+                        "proposals": {column: patch["lanes"][column] for column in preview["proposal_columns"]},
+                    }
+        return {"elements": elements, "has_more": has_more, "previews": previews}
 
     @property
     def hunk_hashes(self) -> dict[str, str]:
@@ -111,7 +143,7 @@ def _json_proposal_block(block: object) -> tuple:
     if isinstance(block, ProposalTable):
         return ("table", block.caption, block.headers, block.rows)
     if isinstance(block, ProposalFigure):
-        return ("figure", block.src, block.caption, block.alt)
+        return ("figure", block.reference, block.content_sha256, block.caption, block.alt)
     raise TypeError(f"{type(block).__name__} is not a JSON value or proposal block")
 
 
@@ -220,7 +252,31 @@ def _proposal_reader(
     static_dir: Path,
     inline_assets: bool,
     server_mode: bool,
+    figure_inputs: dict[str, FileStamp | None],
+    figure_digests: dict[str, str],
 ) -> Callable[[dict, str], dict[str, list[str | ProposalFigure | ProposalTable]]]:
+    resolved: dict[str, tuple[Path, str, str]] = {}
+    by_target: dict[Path, tuple[str, str]] = {}
+
+    def read_figure(src: str, where: str) -> tuple[Path, str, str]:
+        if src not in resolved:
+            target = resolve_asset_reference(src, assets_dir=local_assets_dir, asset_mounts=asset_mounts)
+            figure_inputs[src] = file_stamp(target)
+            mime = _FIGURE_MIMES.get(target.suffix.lower()) if target is not None else None
+            if target is None or mime is None:
+                raise ValueError(f"{where}.src does not resolve to a supported image: {src!r}")
+            if target not in by_target:
+                if inline_assets:
+                    raw = target.read_bytes()
+                    digest = hashlib.sha256(raw).hexdigest()
+                    url = f"data:{mime};base64,{b64encode(raw).decode('ascii')}"
+                else:
+                    digest, url = _sha256_file(target), ""
+                by_target[target] = (digest, url)
+            digest, url = by_target[target]
+            figure_digests[src] = digest
+            resolved[src] = (target, digest, url)
+        return resolved[src]
 
     def proposal_blocks(value: object, where: str) -> list[str | ProposalFigure | ProposalTable]:
         if isinstance(value, str):
@@ -266,20 +322,14 @@ def _proposal_reader(
                 raise ValueError(f"{at}.src must be an assets/<file> or mounts/<alias>/<file> reference")
             if not isinstance(alt, str) or not isinstance(caption, str):
                 raise ValueError(f"{at}.alt and {at}.caption must be text")
-            target = resolve_asset_reference(src, assets_dir=local_assets_dir, asset_mounts=asset_mounts)
-            mime = _FIGURE_MIMES.get(target.suffix.lower()) if target is not None else None
-            if target is None or mime is None:
-                raise ValueError(f"{at}.src does not resolve to a supported image: {src!r}")
-            if inline_assets:
-                encoded = b64encode(target.read_bytes()).decode("ascii")
-                url = f"data:{mime};base64,{encoded}"
-            elif server_mode:
+            target, digest, url = read_figure(src, at)
+            if server_mode and not inline_assets:
                 namespace, _, tail = src.partition("/")
                 prefix = assets_url_prefix if namespace == "assets" else mounts_url_prefix
-                url = f"{prefix.rstrip('/')}/{quote(tail)}"
-            else:
+                url = f"{prefix.rstrip('/')}/{quote(tail)}?v={digest}"
+            elif not inline_assets:
                 url = static_asset_url(target, static_dir)
-            blocks.append(ProposalFigure(src=url, alt=alt, caption=caption))
+            blocks.append(ProposalFigure(src=url, reference=src, content_sha256=digest, alt=alt, caption=caption))
         return blocks
 
     def proposals_for(row: dict, where: str) -> dict[str, list[str | ProposalFigure | ProposalTable]]:
@@ -389,6 +439,7 @@ def load_workspace_snapshot(
     server_mode: bool = False,
     default_session_id: str = "",
     workspace_name: str | None = None,
+    figure_inputs: dict[str, FileStamp | None] | None = None,
 ) -> WorkspaceSnapshot:
     """Read a workspace without rendering the full page."""
     manifest = read_manifest(workspace_dir)
@@ -398,10 +449,13 @@ def load_workspace_snapshot(
     asset_mounts = normalize_asset_mounts(workspace_dir, manifest.get("asset_mounts"))
     local_assets_dir = assets_dir if assets_dir is not None else workspace_dir / "assets"
     static_dir = output_dir if output_dir is not None else workspace_dir
+    if figure_inputs is None:
+        figure_inputs = {}
+    figure_digests: dict[str, str] = {}
     proposals_for = _proposal_reader(
         local_assets_dir=local_assets_dir, asset_mounts=asset_mounts, assets_url_prefix=assets_url_prefix,
         mounts_url_prefix=mounts_url_prefix, static_dir=static_dir, inline_assets=inline_assets,
-        server_mode=server_mode,
+        server_mode=server_mode, figure_inputs=figure_inputs, figure_digests=figure_digests,
     )
 
     docx_path = _baseline_path(workspace_dir, manifest)
@@ -424,6 +478,7 @@ def load_workspace_snapshot(
     loaded_groups: list[dict] = []
     group_structure: list[dict] = []
     hunk_anchor_metadata: dict[str, dict] = {}
+    context_links: dict[int, list[str]] = {}
     rev_hasher = hashlib.sha256()
     rev_hasher.update(source_sha.encode("utf-8"))
     rev_hasher.update(json.dumps(manifest, ensure_ascii=False, sort_keys=True).encode("utf-8"))
@@ -446,9 +501,12 @@ def load_workspace_snapshot(
             # Build source HTML from DOCX anchors and/or inline source text
             source_parts: list[str] = []
             context_bounds = None
+            positions: list[int] = []
             selections = _resolve_hunk_anchors(word_source, row, where)
             if word_source is not None and selections:
-                positions = [position for selection in selections for position in selection.positions]
+                positions = sorted({position for selection in selections for position in selection.positions})
+                for position in positions:
+                    context_links.setdefault(position, []).append(hid)
                 context_bounds = (min(positions), max(positions), word_source.body_size)
                 source_parts.extend(word_source.render_anchor(selection) for selection in selections)
             if row.get("source"):
@@ -475,6 +533,7 @@ def load_workspace_snapshot(
                 "notes": notes,
                 "proposals": proposals,
                 "context_bounds": context_bounds,
+                "context_anchors": [selection.label for selection in selections],
                 **anchor_metadata,
                 **_round_feedback(row, where),
                 "anchors": row.get("anchors", []),
@@ -482,7 +541,7 @@ def load_workspace_snapshot(
             hunk["hunk_hash"] = _sha256_json(hunk)
             hunk["group_file"] = group_file
             # Titles and context controls sit outside the lanes that a hot patch replaces.
-            hunk_structure.append((hid, hunk["title"], context_bounds))
+            hunk_structure.append((hid, hunk["title"], positions))
             hunks_by_id[hid] = hunk
             hunks_out.append(hunk)
         loaded_groups.append({"id": gid, "title": gtitle, "hunks": hunks_out})
@@ -503,6 +562,8 @@ def load_workspace_snapshot(
         history = manifest["history"]
 
     refs = list(manifest.get("refs") or [])
+    if figure_digests:
+        rev_hasher.update(_sha256_json(figure_digests).encode("ascii"))
     review_revision = rev_hasher.hexdigest()
     structural_fingerprint = _sha256_json({
         "manifest": {key: value for key, value in manifest.items() if key != "groups"},
@@ -528,6 +589,8 @@ def load_workspace_snapshot(
         asset_mounts=asset_mounts,
         hunk_anchor_metadata=hunk_anchor_metadata,
         default_session_id=configured_session_id(manifest, default_session_id),
+        word_source=word_source,
+        context_links=context_links,
     )
 
 
@@ -557,6 +620,17 @@ def load_workspace(
         default_session_id=default_session_id,
         workspace_name=workspace_name,
     )
+    return render_workspace(
+        snapshot, workspace_dir, server_mode=server_mode, default_session_id=default_session_id,
+        session_rows=session_rows, url_prefix=url_prefix,
+    )
+
+
+def render_workspace(
+    snapshot: WorkspaceSnapshot, workspace_dir: Path, *, server_mode: bool, default_session_id: str,
+    session_rows: list[dict[str, str]] | None, url_prefix: str,
+) -> tuple[str, dict]:
+    """Render a normalized snapshot without rereading its inputs."""
 
     html = render_page(
         workspace_id=snapshot.workspace_id,
@@ -573,7 +647,7 @@ def load_workspace(
         history=snapshot.history,
         server_mode=server_mode,
         context_count=DEFAULT_CONTEXT_COUNT,
-        default_session_id=snapshot.default_session_id,
+        default_session_id=snapshot.default_session_id or default_session_id.strip(),
         session_rows=session_rows,
         url_prefix=url_prefix,
     )
@@ -590,44 +664,3 @@ def load_workspace(
     }
     return html, meta
 
-
-def load_context(
-    workspace_dir: Path, *, assets_dir: Path, url_prefix: str, direction: str, anchor_index: int, count: int,
-) -> dict:
-    """Load a window of original body elements and any same-workspace revision previews."""
-    manifest = read_manifest(workspace_dir)
-    docx_path = _baseline_path(workspace_dir, manifest)
-    if docx_path is None:
-        return {"elements": [], "has_more": False, "previews": {}}
-    assets_url_prefix = f"{url_prefix}/assets"
-    source = WordSource(docx_path, assets_dir=assets_dir, assets_url_prefix=assets_url_prefix)
-    elements, has_more = source.context_window(direction, anchor_index, count)
-    previews: dict[str, dict] = {}
-    if elements:
-        revisions: dict[int, list[str]] = {element["body_index"]: [] for element in elements}
-        proposals_for = _proposal_reader(
-            local_assets_dir=assets_dir,
-            asset_mounts=normalize_asset_mounts(workspace_dir, manifest.get("asset_mounts")),
-            assets_url_prefix=assets_url_prefix, mounts_url_prefix=f"{url_prefix}/mounts",
-            static_dir=workspace_dir, inline_assets=False, server_mode=True,
-        )
-        for group in workspace_groups(workspace_dir, manifest):
-            rows, _, _ = _read_group(workspace_dir, group)
-            for index, row in enumerate(rows):
-                where = f"{group['id']}[{index}]"
-                selections = _resolve_hunk_anchors(source, row, where)
-                matched = {
-                    position for selection in selections for position in selection.positions if position in revisions
-                }
-                if matched:
-                    hunk_id = str(row["id"])
-                    proposals = proposals_for(row, where)
-                    previews[hunk_id] = {
-                        "anchors": [selection.label for selection in selections],
-                        "proposals": {key: render_proposal_body(blocks) for key, blocks in proposals.items() if blocks},
-                    }
-                    for position in matched:
-                        revisions[position].append(hunk_id)
-        for element in elements:
-            element["revisions"] = revisions[element["body_index"]]
-    return {"elements": elements, "has_more": has_more, "previews": previews}

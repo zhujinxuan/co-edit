@@ -554,9 +554,11 @@ APP_SCRIPT = r"""
   const sessionManual = document.getElementById("push-session-manual");
   const pushWatermarks = new Map();
   const pushesInFlight = new Set();
+  const archivesInFlight = new Set();
   const pushCooldowns = new Set();
   let stateReady = !serverMode;
   let refreshContextVisibility;
+  let refreshContextPreview;
 
   let visibleCols = new Set(columns.filter(c => c.default_visible !== false).map(c => c.id));
   try {
@@ -671,6 +673,11 @@ APP_SCRIPT = r"""
     return row.ack_hunk_hash === card.dataset.hunkHash ? "confirmed" : "replied";
   }
 
+  function needsApproval(card) {
+    return pushLifecycle(card) !== "waiting"
+      && pushWatermarks.get(card.dataset.hunkId)?.ack_hunk_hash !== card.dataset.hunkHash;
+  }
+
   function refreshPushControls(card) {
     const button = card.querySelector("[data-hunk-push]");
     if (!button) return;
@@ -694,7 +701,7 @@ APP_SCRIPT = r"""
     badge.hidden = lifecycle === "idle";
     badge.title = lifecycle === "waiting" ? pushWatermarks.get(id).pushed_at : "";
     const reapprove = card.querySelector("[data-hunk-reapprove]");
-    reapprove.hidden = !(stateReady && lifecycle === "replied" && status === "approved");
+    reapprove.hidden = !(stateReady && status === "approved" && needsApproval(card));
   }
 
   function acknowledgeVersion(card, approved) {
@@ -720,24 +727,56 @@ APP_SCRIPT = r"""
       panel.classList.toggle("is-chosen", Boolean(chosenCol) && panel.dataset.colId === chosenCol);
     });
     refreshPushControls(card);
+    applyCardFilter(card);
   }
 
   function archivePushedComment(card) {
     const id = card.dataset.hunkId;
-    if (!stateReady || pushesInFlight.has(id)) return false;
+    if (!serverMode || !stateReady || pushesInFlight.has(id) || archivesInFlight.has(id)) return;
     const lifecycle = pushLifecycle(card);
-    if (lifecycle !== "replied" && lifecycle !== "confirmed") return false;
+    if (lifecycle !== "replied" && lifecycle !== "confirmed") return;
     const textarea = card.querySelector("textarea[data-field='comment']");
-    const sent = pushWatermarks.get(id)?.pushed_comment;
-    if (!textarea || textarea === document.activeElement || !sent?.trim() || textarea.value !== sent) return false;
+    const receipt = pushWatermarks.get(id);
+    const sent = receipt?.pushed_comment;
+    if (!textarea || textarea === document.activeElement || !sent?.trim() || textarea.value !== sent) return;
 
-    const archive = card.querySelector("[data-archived-comment]");
-    archive.querySelector("p").textContent = sent;
-    archive.hidden = false;
-    textarea.value = "";
-    const status = card.querySelector("select[data-field='status']");
-    if (status.value === "revise") status.value = "pending";
-    return true;
+    const expected = { ack_hunk_hash: "", ...receipt, ...reviewFields(card) };
+    const stillMatches = () => {
+      if (textarea === document.activeElement || pushesInFlight.has(id) || pushLifecycle(card) === "waiting") {
+        return false;
+      }
+      const row = { ack_hunk_hash: "", ...pushWatermarks.get(id), ...reviewFields(card) };
+      return Object.entries(expected).every(([key, value]) => row[key] === value);
+    };
+    archivesInFlight.add(id);
+    // Serialize with this tab's saves, but never trigger a whole-workspace save for a passive update.
+    saveQueue = saveQueue.then(async saved => {
+      const hunk_hash = card.dataset.hunkHash;
+      try {
+        if (!stillMatches()) return saved;
+        const res = await fetch(apiUrl("state/archive"), {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ hunk_id: id, hunk_hash, expected })
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if ((await res.json()).archived && stillMatches()) {
+          const archive = card.querySelector("[data-archived-comment]");
+          archive.querySelector("p").textContent = sent;
+          archive.hidden = false;
+          textarea.value = "";
+          const status = card.querySelector("select[data-field='status']");
+          if (status.value === "revise") status.value = "pending";
+          refreshCardBadges(card);
+        }
+      } catch (err) {
+        report(`未能归档已推送批注：${err.message}`, "error");
+      } finally {
+        archivesInFlight.delete(id);
+        if (card.dataset.hunkHash !== hunk_hash) archivePushedComment(card);
+      }
+      return saved;
+    });
   }
 
   function applyStateToUi(payload) {
@@ -841,9 +880,9 @@ APP_SCRIPT = r"""
       el.addEventListener(el.tagName === "SELECT" ? "change" : "input", onChange);
     });
     card.querySelector("[data-hunk-reapprove]")?.addEventListener("click", () => {
-      if (!stateReady || pushLifecycle(card) !== "replied") return;
+      if (!stateReady || !needsApproval(card)) return;
       acknowledgeVersion(card, true);
-      refreshPushControls(card);
+      refreshCardBadges(card);
       editState();
     });
   }
@@ -851,17 +890,17 @@ APP_SCRIPT = r"""
   // Group / status filters
   let activeGroup = "ALL";
   let activeStateFilter = "ALL";
+  function applyCardFilter(card) {
+    const grpOk = activeGroup === "ALL" || card.dataset.group === activeGroup;
+    const {status, choice, comment} = reviewFields(card);
+    let stOk = true;
+    if (activeStateFilter === "OPEN") stOk = status !== "approved" || needsApproval(card);
+    else if (activeStateFilter === "COMMENTED") stOk = Boolean(comment.trim() || choice) || status !== "pending";
+    card.classList.toggle("hidden", !(grpOk && stOk));
+  }
+
   function applyFilters() {
-    for (const card of hunks) {
-      const grpOk = activeGroup === "ALL" || card.dataset.group === activeGroup;
-      const st = card.querySelector("select[data-field='status']")?.value || "pending";
-      const choice = card.querySelector("select[data-field='choice']")?.value || "";
-      const comment = card.querySelector("textarea[data-field='comment']")?.value.trim() || "";
-      let stOk = true;
-      if (activeStateFilter === "OPEN") stOk = st !== "approved" || pushLifecycle(card) === "replied";
-      else if (activeStateFilter === "COMMENTED") stOk = Boolean(comment || choice) || st !== "pending";
-      card.classList.toggle("hidden", !(grpOk && stOk));
-    }
+    hunks.forEach(applyCardFilter);
   }
   document.querySelectorAll("[data-group-filter]").forEach(btn => {
     btn.addEventListener("click", () => {
@@ -889,6 +928,9 @@ APP_SCRIPT = r"""
     let sourceVisible;
     const displays = [];
     const refreshers = [];
+    const patchers = [];
+    const recentPreviews = new Map();
+    let previewVersion = 0;
     const updateModeButtons = () => {
       for (const button of modeButtons) {
         const active = button.dataset.contextMode === mode;
@@ -921,7 +963,18 @@ APP_SCRIPT = r"""
       return link;
     }
 
-    function renderEntry(entry, previews, seen) {
+    function updatePreview(preview, revision, column) {
+      preview.scope.textContent = `整项方案预览 · ${revision.anchors.join("、")}`;
+      const hasProposal = Object.hasOwn(revision.proposals, column);
+      preview.body.classList.toggle("review-meta", !hasProposal);
+      if (hasProposal) {
+        if (preview.body.innerHTML !== revision.proposals[column]) preview.body.innerHTML = revision.proposals[column];
+      } else {
+        preview.body.textContent = "（该方案未修改此审阅项）";
+      }
+    }
+
+    function renderEntry(entry, previews, seen, rendered) {
       const row = document.createElement("div");
       row.className = "lane-grid context-row";
       const revisions = mode === "linked" ? entry.revisions : [];
@@ -950,21 +1003,17 @@ APP_SCRIPT = r"""
         } else if (col.role === "proposal" && firstRevisions.length) {
           cell.classList.add("context-entry", "context-proposal-linked");
           for (const hunkId of firstRevisions) {
-            const revision = previews.get(hunkId);
             const preview = document.createElement("div");
             preview.className = "context-preview";
             const heading = document.createElement("header");
             const scope = document.createElement("span");
             scope.className = "review-meta";
-            scope.textContent = `整项方案预览 · ${revision.anchors.join("、")}`;
-            heading.append(jumpBadge(hunkId), scope);
             const body = document.createElement("div");
-            if (Object.hasOwn(revision.proposals, col.id)) {
-              body.innerHTML = revision.proposals[col.id];
-            } else {
-              body.className = "review-meta";
-              body.textContent = "（该方案未修改此审阅项）";
-            }
+            const parts = {scope, body};
+            if (!rendered.has(hunkId)) rendered.set(hunkId, new Map());
+            rendered.get(hunkId).set(col.id, parts);
+            updatePreview(parts, previews.get(hunkId), col.id);
+            heading.append(jumpBadge(hunkId), scope);
             preview.append(heading, body);
             cell.append(preview);
           }
@@ -988,6 +1037,7 @@ APP_SCRIPT = r"""
       let hasMore = available() > 0;
       const entries = [];
       const previews = new Map();
+      const rendered = new Map();
       let loading = false;
       let loadFailed = false;
       const requestCount = () => Math.min(cfg.context_count, available());
@@ -1012,9 +1062,15 @@ APP_SCRIPT = r"""
       displays.push(display);
       const render = () => {
         const seen = new Set();
-        output.replaceChildren(...entries.map(entry => renderEntry(entry, previews, seen)));
+        rendered.clear();
+        output.replaceChildren(...entries.map(entry => renderEntry(entry, previews, seen, rendered)));
       };
       refreshers.push(render);
+      patchers.push((id, preview) => {
+        if (!previews.has(id)) return;
+        previews.set(id, preview);
+        for (const [column, parts] of rendered.get(id) || []) updatePreview(parts, preview, column);
+      });
 
       expand.addEventListener("click", async () => {
         loading = true;
@@ -1022,12 +1078,16 @@ APP_SCRIPT = r"""
         display();
         try {
           const query = new URLSearchParams({direction, anchor_index: String(cursor), count: String(requestCount())});
+          const requestedAt = previewVersion;
           const response = await fetch(`${apiUrl("context")}?${query}`);
           if (!response.ok) throw new Error(`HTTP ${response.status}`);
           const page = await response.json();
           const elements = page.elements;
           if (elements.length) {
-            for (const [id, preview] of Object.entries(page.previews)) previews.set(id, preview);
+            for (const [id, preview] of Object.entries(page.previews)) {
+              const current = recentPreviews.get(id);
+              previews.set(id, current?.version > requestedAt ? current.preview : preview);
+            }
             if (before) {
               cursor = elements[0].body_index;
               entries.unshift(...elements);
@@ -1048,6 +1108,7 @@ APP_SCRIPT = r"""
       collapse.addEventListener("click", () => {
         entries.length = 0;
         previews.clear();
+        rendered.clear();
         loadFailed = false;
         cursor = initial;
         hasMore = available() > 0;
@@ -1065,9 +1126,15 @@ APP_SCRIPT = r"""
         refreshers.forEach(refresh => refresh());
       });
     }
-    return () => {
-      sourceVisible = columns.some(col => col.role === "source" && visibleCols.has(col.id));
-      displays.forEach(display => display());
+    return {
+      refreshVisibility() {
+        sourceVisible = columns.some(col => col.role === "source" && visibleCols.has(col.id));
+        displays.forEach(display => display());
+      },
+      patchPreview(id, preview) {
+        recentPreviews.set(id, {version: ++previewVersion, preview});
+        patchers.forEach(patch => patch(id, preview));
+      }
     };
   }
 
@@ -1151,13 +1218,17 @@ APP_SCRIPT = r"""
       history.hidden = !patch.reply_history.length;
     }
 
-    const archived = archivePushedComment(card);
+    if (refreshContextPreview) {
+      const {anchors, proposal_columns} = patch.preview;
+      const proposals = Object.fromEntries(proposal_columns.map(id => [id, patch.lanes[id]]));
+      refreshContextPreview(card.dataset.hunkId, {anchors, proposals});
+    }
+    archivePushedComment(card);
     refreshCardBadges(card);
     if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
       card.animate([{ boxShadow: "0 0 0 3px #5eead4" }, { boxShadow: "0 0 0 3px transparent" }],
         { duration: 1050, easing: "ease-out" });
     }
-    return archived;
   }
 
   function subscribeWorkspace(updateSessions) {
@@ -1195,14 +1266,12 @@ APP_SCRIPT = r"""
           const data = await res.json();
           if (reloadRequired) return;
           if (!pending.size) setRevision(data.review_revision);
-          let archived = false;
           for (const id of requested) {
             if (pending.has(id)) continue;
             const card = cards.get(id);
             const patch = data.hunks[id];
-            if (card.dataset.hunkHash !== patch.hunk_hash && patchHunk(card, patch)) archived = true;
+            if (card.dataset.hunkHash !== patch.hunk_hash) patchHunk(card, patch);
           }
-          if (archived) editState();
           if (!pending.size) banner.classList.remove("visible");
         } catch {
           if (reloadRequired) return;
@@ -1265,7 +1334,6 @@ APP_SCRIPT = r"""
           throw new Error("无效的审阅状态");
         }
         applyStateToUi(diskState);
-        applyFilters();
       } catch (err) {
         stateStatus.dataset.error = "true";
         stateStatus.textContent = `无法读取已保存的审阅状态：${err.message}。审阅编辑和推送已暂停。`;
@@ -1276,14 +1344,10 @@ APP_SCRIPT = r"""
       for (const control of reviewControls) control.disabled = false;
       exportBtn.disabled = importBtn.disabled = false;
       stateStatus.textContent = "已连接本地服务，修改自动保存。";
-      let archived = false;
       for (const card of hunks) {
-        if (archivePushedComment(card)) {
-          refreshCardBadges(card);
-          archived = true;
-        } else refreshPushControls(card);
+        archivePushedComment(card);
+        refreshCardBadges(card);
       }
-      if (archived) editState();
     }
     retry.addEventListener("click", loadDiskState);
     await loadDiskState();
@@ -1297,6 +1361,9 @@ APP_SCRIPT = r"""
     const configuredId = sessionManual.defaultValue;
     let target = { session_id: configuredId };
     let sessionInputDirty = false;
+    let sessionSnapshot;
+    let refreshNumber = 0;
+    const retiredEpochs = new Set();
     try {
       const previous = JSON.parse(localStorage.getItem(targetKey));
       if (typeof previous?.session_id === "string") {
@@ -1344,7 +1411,18 @@ APP_SCRIPT = r"""
       }
     });
 
-    function updateSessions(data) {
+    function updateSessions(data, requestedAt = sessionSnapshot) {
+      const epoch = data.sessions_epoch;
+      if (retiredEpochs.has(epoch)) return;
+      if (sessionSnapshot) {
+        if (epoch === sessionSnapshot.sessions_epoch) {
+          if (data.sessions_version < sessionSnapshot.sessions_version) return;
+        } else {
+          if (requestedAt !== sessionSnapshot) return;
+          retiredEpochs.add(sessionSnapshot.sessions_epoch);
+        }
+      }
+      sessionSnapshot = data;
       const sessions = data.sessions;
       if (data.hub_online && !data.warning && !data.error) {
         hubBadge.textContent = `live-push 在线 (${sessions.length} 会话)`;
@@ -1370,11 +1448,15 @@ APP_SCRIPT = r"""
     }
 
     refreshSessBtn.addEventListener("click", async () => {
+      const refresh = ++refreshNumber;
+      const requestedAt = sessionSnapshot;
       try {
         const res = await fetch(apiUrl("live-push/sessions?refresh=1"));
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        updateSessions(await res.json());
+        const data = await res.json();
+        if (refresh === refreshNumber) updateSessions(data, requestedAt);
       } catch {
+        if (refresh !== refreshNumber || requestedAt !== sessionSnapshot) return;
         hubBadge.textContent = "live-push 不可达";
         hubBadge.className = "hub-badge offline";
       }
@@ -1387,6 +1469,7 @@ APP_SCRIPT = r"""
         const { session_id: sessionId, harness } = target;
         const id = card.dataset.hunkId;
         const oldAck = pushWatermarks.get(id)?.ack_hunk_hash;
+        let delivered = false;
         pushesInFlight.add(id);
         pushCooldowns.add(id);
         refreshPushControls(card);
@@ -1412,25 +1495,34 @@ APP_SCRIPT = r"""
           row.pushed_comment = out.pushed_comment;
           if (row.ack_hunk_hash === oldAck) delete row.ack_hunk_hash;
           pushWatermarks.set(id, row);
+          delivered = true;
         } catch (err) {
           report(`推送失败：${err.message}`, "error");
           return;
         } finally {
           pushesInFlight.delete(id);
-          refreshPushControls(card);
+          if (!delivered) archivePushedComment(card);
+          refreshCardBadges(card);
         }
-        // The agent can update the card before the Hub returns the exact comment it sent.
-        if (archivePushedComment(card)) refreshCardBadges(card);
+        // Persist the receipt before the conditional archive can reconcile a reply that raced delivery.
         editState();
-        if (await flushState()) report(`已推送此条意见到会话 ${sessionId.slice(0, 12)}…`, "ok");
-        else report("已推送此条意见，但未能将推送记录保存到磁盘。", "error");
+        if (await flushState()) {
+          archivePushedComment(card);
+          report(`已推送此条意见到会话 ${sessionId.slice(0, 12)}…`, "ok");
+        } else {
+          report("已推送此条意见，但未能将推送记录保存到磁盘。", "error");
+        }
       });
     }
 
     return updateSessions;
   }
 
-  if (serverMode) refreshContextVisibility = initContext();
+  if (serverMode) {
+    const context = initContext();
+    refreshContextVisibility = context?.refreshVisibility;
+    refreshContextPreview = context?.patchPreview;
+  }
   applyColumnVisibility();
   initBackend();
 })();
@@ -1503,6 +1595,8 @@ class ProposalFigure:
     """A proposal image with a URL already resolved by the workspace loader."""
 
     src: str
+    reference: str
+    content_sha256: str
     caption: str = ""
     alt: str = ""
 
@@ -1687,6 +1781,7 @@ def _session_options(configured_id: str, sessions: list[dict[str, str]]) -> str:
 def render_hunk_payload(hunk: dict, columns: list[dict]) -> dict:
     """Render an agent-owned hunk's replaceable lanes and feedback, excluding reviewer state."""
     lanes: dict[str, str] = {}
+    proposal_columns: list[str] = []
     for col in columns:
         column_id, role = col["id"], col["role"]
         if role == "source":
@@ -1699,7 +1794,10 @@ def render_hunk_payload(hunk: dict, columns: list[dict]) -> dict:
                 else '<p class="review-meta">本项无额外评注。</p>'
             )
         elif role == "proposal":
-            lanes[column_id] = render_proposal_body(hunk["proposals"].get(column_id, []))
+            blocks = hunk["proposals"].get(column_id, [])
+            lanes[column_id] = render_proposal_body(blocks)
+            if blocks:
+                proposal_columns.append(column_id)
     status = hunk["status"]
     return {
         "hunk_hash": hunk["hunk_hash"],
@@ -1708,6 +1806,7 @@ def render_hunk_payload(hunk: dict, columns: list[dict]) -> dict:
         "reply_history": hunk["reply_history"],
         "lanes": lanes,
         "status_badge": f'<span class="badge">{escape(status)}</span>' if status else "",
+        "preview": {"anchors": hunk["context_anchors"], "proposal_columns": proposal_columns},
     }
 
 

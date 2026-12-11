@@ -137,7 +137,11 @@ class SessionSubscriptionTests(unittest.TestCase):
             return json.loads(self.get(path))
 
         initial = get(root)
-        self.assertEqual(initial, {"hub_online": True, "hub_pid": 701, "sessions": []})
+        epoch = initial["sessions_epoch"]
+        self.assertTrue(epoch)
+        self.assertEqual(initial, {
+            "hub_online": True, "hub_pid": 701, "sessions": [], "sessions_epoch": epoch, "sessions_version": 1,
+        })
         self.assertEqual(self.requests.get_nowait()[0], "/healthz")
         self.assertEqual(self.requests.get_nowait()[0], "/sessions")
         online = {"session_id": "verified", "harness": "antigravity"}
@@ -145,12 +149,24 @@ class SessionSubscriptionTests(unittest.TestCase):
         self.assertEqual(get(mounted), initial)
         self.assertTrue(self.requests.empty())
 
-        refreshed = {**initial, "sessions": [online]}
+        refreshed = {**initial, "sessions": [online], "sessions_version": 2}
         self.assertEqual(get(f"{mounted}?refresh=1"), refreshed)
         self.assertEqual(self.requests.get_nowait()[0], "/healthz")
         self.assertEqual(self.requests.get_nowait()[0], "/sessions")
         self.assertEqual(get(root), refreshed)
         self.assertTrue(self.requests.empty())
+
+    def test_new_server_instance_starts_a_distinct_session_epoch(self) -> None:
+        workspace = self.root / "review"
+        write_json(workspace / "coedit.json", {})
+        path = "/api/live-push/sessions"
+        self.start(workspace, session_poll_interval=60)
+        before = json.loads(self.get(path))
+
+        self.start(workspace, session_poll_interval=60)
+        after = json.loads(self.get(path))
+        self.assertNotEqual(after["sessions_epoch"], before["sessions_epoch"])
+        self.assertEqual(after["sessions_version"], 1)
 
     def test_sse_sends_initial_and_changed_snapshots_to_all_open_tabs(self) -> None:
         workspace = self.root / "review"
@@ -181,7 +197,8 @@ class SessionSubscriptionTests(unittest.TestCase):
             self.fail("no session update was received on the open event stream")
 
         tabs = (connect(), connect())
-        initial = {"hub_online": True, "hub_pid": 701, "sessions": []}
+        initial = json.loads(self.get("/api/live-push/sessions"))
+        self.assertEqual(initial["sessions_version"], 1)
         for tab in tabs:
             self.assertEqual(next_snapshot(tab), initial)
             self.assertEqual(tab.readline(), b"event: workspace\n")
@@ -192,13 +209,17 @@ class SessionSubscriptionTests(unittest.TestCase):
         online = {"session_id": "verified", "harness": "antigravity"}
         self.responses["/sessions"] = (200, {"sessions": [online]})
         for tab in tabs:
-            self.assertEqual(next_snapshot(tab), {**initial, "sessions": [online]})
+            self.assertEqual(next_snapshot(tab), {**initial, "sessions": [online], "sessions_version": 2})
         self.responses["/healthz"] = (200, {"ok": True, "service": "live-push-hub", "pid": 702})
         for tab in tabs:
-            self.assertEqual(next_snapshot(tab), {**initial, "hub_pid": 702, "sessions": [online]})
+            self.assertEqual(
+                next_snapshot(tab), {**initial, "hub_pid": 702, "sessions": [online], "sessions_version": 3}
+            )
         self.responses["/healthz"] = (503, {})
         for tab in tabs:
-            self.assertEqual(next_snapshot(tab), {"hub_online": False, "hub_pid": None, "sessions": []})
+            self.assertEqual(next_snapshot(tab), {
+                **initial, "hub_online": False, "hub_pid": None, "sessions_version": 4,
+            })
 
     def test_page_shows_configured_target_before_and_after_verification(self) -> None:
         workspace = self.root / "review"

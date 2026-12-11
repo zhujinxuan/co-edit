@@ -165,10 +165,32 @@ class DocxContextTests(unittest.TestCase):
         self.assertEqual(first["anchors"], ["/body/tbl[1]（第 1 行）"])
         self.assertEqual(second["anchors"], ["/body/tbl[1]（第 3 行）"])
         self.assertIn("&lt;script&gt;no&lt;/script&gt;", first["proposals"]["scheme-a"])
-        self.assertIn('src="/w/draft/assets/plot.png"', first["proposals"]["scheme-a"])
+        self.assertIn('src="/w/draft/assets/plot.png?v=', first["proposals"]["scheme-a"])
         self.assertIn("New header", first["proposals"]["scheme-b"])
         self.assertIn("New last row", second["proposals"]["scheme-b"])
         self.assertNotIn("scheme-a", second["proposals"])
+
+    def test_hunk_patch_and_linked_context_share_the_revised_preview(self) -> None:
+        other = {"id": "second", "anchors": [{"p": [1]}], "proposal": "Unchanged context"}
+        self.configure([
+            {"id": "target", "anchors": [{"tbl": 1, "rows": [1]}], "proposal": "Original title"}, other,
+        ])
+        self.start()
+        before = self.context(direction="before", anchor_index=4)
+
+        self.configure([
+            {"id": "target", "anchors": [{"tbl": 1, "rows": [3]}], "proposal": "Revised total"}, other,
+        ])
+        status, raw = self.get("/w/draft/api/hunks?ids=target")
+        self.assertEqual(status, 200)
+        patch = json.loads(raw)["hunks"]["target"]
+        self.assertEqual(
+            patch["preview"], {"anchors": ["/body/tbl[1]（第 3 行）"], "proposal_columns": ["proposal"]}
+        )
+        self.assertIn("Revised total", patch["lanes"]["proposal"])
+        preview = {"anchors": ["/body/tbl[1]（第 3 行）"], "proposals": {"proposal": patch["lanes"]["proposal"]}}
+        after = self.context(direction="before", anchor_index=4)
+        self.assertEqual(after["previews"], {"target": preview, "second": before["previews"]["second"]})
 
     def test_revision_context_previews_show_complete_structured_and_pipe_tables(self) -> None:
         self.configure([{
