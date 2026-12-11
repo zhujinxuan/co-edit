@@ -9,12 +9,13 @@
 **Status:** ready-for-agent
 
 - [ ] Verify that `ProposalTable` and Markdown pipe-table proposals render as `.proposal-table` HTML inside `GET /w/<name>/api/context` revision-highlighted `previews` (fix if missing) and add a regression test in `tests/test_docx_context.py`.
-- [ ] Update `references/schema.md` to document:
+  - HTTP regression added for both forms, including every header/row and cell-level diff markup. Verification pending.
+- [x] Update `references/schema.md` to document:
   - Proposal table block syntax (`{"type": "table", "caption", "headers", "rows"}`) with cell-level `<del>`/`<ins>` and Markdown pipe-table auto-parsing.
   - Optional hunk fields `round`, `agent_reply`, `reply_history`.
   - Optional `coedit-state/v1` push watermarks (`pushed_at`, `pushed_hunk_hash`, `pushed_round`, `pushed_comment`, `ack_hunk_hash`).
   - v2 HTTP & SSE contract (`GET /w/<name>/api/hunks`, `GET /api/live-push/sessions?refresh=1`, per-hunk `POST /w/<name>/api/live-push/send`, SSE `event: sessions` and `event: hunks_updated`).
-- [ ] Update `SKILL.md` to document:
+- [x] Update `SKILL.md` to document:
   - The **Full-Draft Authoring Rule** (all prose and table hunks must output complete revised paragraphs and complete tables in `proposal`; no summary placeholders like "同表 X" or "同步更新为……"; explanations go in `notes`).
   - The **Per-Hunk Async Loop** (how agents respond to single-hunk wakes by updating only the targeted hunk, incrementing `round`, writing `agent_reply`, and saving atomically for in-place hot-patching).
 - [ ] Run and pass all repo verification gates:

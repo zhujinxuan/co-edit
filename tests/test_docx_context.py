@@ -170,6 +170,52 @@ class DocxContextTests(unittest.TestCase):
         self.assertIn("New last row", second["proposals"]["scheme-b"])
         self.assertNotIn("scheme-a", second["proposals"])
 
+    def test_revision_context_previews_show_complete_structured_and_pipe_tables(self) -> None:
+        self.configure([{
+            "id": "access-table",
+            "anchors": [{"tbl": 1, "rows": [3]}],
+            "proposals": {
+                "structured": [{
+                    "type": "table",
+                    "caption": "Access & inspection",
+                    "headers": ["Route", "<del>Interval</del><ins>Frequency</ins>"],
+                    "rows": [
+                        ["North", "<del>Monthly</del><ins>Weekly</ins>"],
+                        ["South", "Quarterly"],
+                    ],
+                }],
+                "pipe": [
+                    "| Route | <del>Interval</del><ins>Schedule</ins> |",
+                    "| --- | --- |",
+                    "| North | <del>Monthly</del><ins>Daily</ins> |",
+                    "| South | Quarterly |",
+                ],
+            },
+        }])
+        self.start()
+
+        page = self.context(direction="after", anchor_index=1, count=1)
+        element, = page["elements"]
+        self.assertEqual(element["anchor"], "/body/tbl[1]")
+        self.assertIn("Omitted row", element["html"])
+        self.assertEqual(element["revisions"], ["access-table"])
+        self.assertEqual(set(page["previews"]), {"access-table"})
+        preview = page["previews"]["access-table"]
+        self.assertEqual(preview["anchors"], ["/body/tbl[1]（第 3 行）"])
+        self.assertEqual(set(preview["proposals"]), {"structured", "pipe"})
+        for scheme, caption, header, frequency in (
+            ("structured", "<caption>Access &amp; inspection</caption>", "Frequency", "Weekly"),
+            ("pipe", "", "Schedule", "Daily"),
+        ):
+            with self.subTest(scheme=scheme):
+                self.assertIn(
+                    f'<table class="proposal-table">{caption}'
+                    f"<thead><tr><th>Route</th><th><del>Interval</del><ins>{header}</ins></th></tr></thead>"
+                    f"<tbody><tr><td>North</td><td><del>Monthly</del><ins>{frequency}</ins></td></tr>"
+                    "<tr><td>South</td><td>Quarterly</td></tr></tbody></table>",
+                    preview["proposals"][scheme],
+                )
+
     def test_live_controls_use_outer_anchors_independently_and_skip_inline_hunks(self) -> None:
         self.configure([
             {"id": "mixed", "anchors": [{"p": [2]}, {"tbl": 1}], "proposal": "Mixed rewrite"},

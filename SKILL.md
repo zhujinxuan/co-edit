@@ -1,6 +1,6 @@
 ---
 name: co-edit
-description: Co-edit document drafts with side-by-side proposals, per-hunk decisions and comments, and live-push feedback. Use for multi-column prose review, competing rewrites, or read-only DOCX anchor review.
+description: Co-edit document drafts with side-by-side prose or table proposals, per-hunk decisions, and asynchronous live-push feedback. Use for competing rewrites, read-only DOCX anchor review, or a co-edit single-hunk wake.
 ---
 
 # Co-edit
@@ -24,7 +24,9 @@ uv run --project "$COEDIT_PROJECT" co-edit init drafts/report --docx baseline.do
 
 ## 2. Author the hunks
 
-Read the [schema reference](references/schema.md) before editing the manifest or hunk JSON; it covers anchors, scheme IDs, figures, asset mounts, and working state. Replace the sample in `hunks/main.json` with small, independently reviewable edits. Keep hunk IDs unique and stable for the same review item. Use inline `source` for text or `anchors` for the baseline DOCX; for anchored source, remove the scaffold's sample `source` text. Write notes separately from replacement prose. The default proposal field is `proposal`; `--schemes` scaffolds `proposals` keyed by `scheme_1`, `scheme_2`, and so on, in label order.
+Read the [schema reference](references/schema.md) for manifest, anchor, and proposal syntax. Replace the sample in `hunks/main.json` with independently reviewable edits and keep each hunk ID unique and stable. Use inline `source` for text or `anchors` for the baseline DOCX; with anchors, remove the scaffold's sample `source`. Use `proposal` for one replacement, or `proposals` keyed by column ID for alternatives (`--schemes` scaffolds `scheme_1`, `scheme_2`, and so on).
+
+**Full-Draft Authoring Rule.** Put every complete revised paragraph and complete revised table in `proposal` (or each offered `proposals` lane). Include all table rows and cells so the reviewer can verify the change in place. Use a [structured table or pipe table](references/schema.md#proposal-tables) with `<del>` and `<ins>` where useful. Put commentary in `notes`; never substitute “同表 X” or “同步更新为……” for the revised text or table.
 
 ## 3. Start the review
 
@@ -47,15 +49,22 @@ uv run --project "$COEDIT_PROJECT" co-edit render drafts/summary
 uv run --project "$COEDIT_PROJECT" co-edit render drafts/methods --inline-assets
 ```
 
-## 4. Consume feedback
+## 4. Run the per-hunk async loop
 
-The served page loads that workspace's `state.json` before enabling editing or wake; if reading fails, restore access and click `重试读取审阅状态`. Before pressing `推送审阅意见给 Agent`, verify the displayed target: a remembered target for this directory and slug overrides the manifest default, which overrides the optional `serve --session-id` fallback. The button finishes saving edits before sending the digest. The Hub token stays server-side.
+The served page enables review and push after loading `state.json`. If reading fails, restore access and click `重试读取审阅状态`. Check the wake target before pushing: a target remembered for this workspace overrides the manifest default, then the `serve --session-id` fallback. Session discovery updates automatically; use `↻` for an immediate refresh. A configured session can appear as pending verification until the Hub reports it online.
 
-On wake, read the `state.json` at the path in the digest, the current manifest, and the relevant hunk files. For offline review, use the exported JSON instead. Match by hunk ID and compare `review_revision` and `source_sha256`; even matching hashes do not prove that a reviewer reconfirmed a carried decision after a proposal change. Apply `choice` and `comment` together: keep original for `__keep_source__`, write from the comment for `__custom__`, or read the exact named proposal. Resolve unclear or stale decisions before writeback. Update the hunk JSON for another review round; the served page prompts for a reload rather than replacing itself. Wait for confirmation of the wording and scope before editing a DOCX copy. `state.json` is the current working draft, not decision history.
+1. **Reviewer:** Set a decision, choose a proposal, or enter a comment, then click `推送此条意见` on that hunk. The page flushes state and sends only that hunk. Keep reviewing other hunks while the agent works; the same hunk can be pushed again with refined feedback.
+2. **Agent on wake:** Read the target path and hunk ID in the digest; use the decision, choice, and exact comment delivered in that message, not newer text in `state.json`. Check the current hunk's round before applying the feedback; resolve any conflict with a newer revision. Edit only that hunk in the named JSON file (the manifest for an inline hunk). Apply the Full-Draft Authoring Rule, increment `round` from the current round (default `1`), and write a concise `agent_reply` describing the changes. To keep earlier feedback, append an entry to `reply_history`; use the delivered comment, not a later draft. See the [round/reply schema](references/schema.md#hunk-arrays).
+3. **Publish:** Atomically replace the target JSON file using a temporary file in the same directory and a rename/replace. Preserve other hunks, IDs, titles, context bounds, and lane layout so the served page patches the existing card in place. Do not edit reviewer-owned `state.json` or the baseline DOCX.
+4. **Reviewer:** Review the updated draft and reply in the card. The page can archive an unchanged, unfocused comment that exactly matches the delivered `pushed_comment`; newer or focused text stays in the editor. Approve the current version; if `已同意` was carried forward from a prior version, use `确认此版本` to approve again.
+
+For offline review, use the exported review JSON and update the hunk file for the next render; there is no wake or hot-patching.
 
 ## 5. Write back an approved DOCX edit
 
-Co-edit never writes DOCX files. Load the `officecli` skill and use OfficeCLI or `python-docx` for the approved edit. Keep these four invariants:
+Co-edit never writes DOCX files. Load the `officecli` skill and use OfficeCLI or `python-docx` for the approved edit.
+
+Before writeback, match the hunk ID and the reviewed baseline `source_sha256`. Require `status: "approved"` and an `ack_hunk_hash` equal to the current hunk hash (from [`/api/hunks`](references/schema.md#hunk-patch-response) for live review or `data-hunk-hash` in the current offline render). Neither a carried approval nor a matching workspace `review_revision` approves revised wording. Apply the confirmed choice and wording: `__keep_source__` leaves the original, `__custom__` follows the confirmed comment, and a proposal column ID selects that exact lane. For a single lane use `proposal`. Resolve ambiguous or stale decisions with the reviewer before editing.
 
 1. **Immutable baseline.** Copy the exact reviewed baseline to a separate output file before any edits. Keep `baseline_docx` pointing to the original and check its SHA-256 against the reviewed state.
 2. **Stable anchors.** Resolve the target in the copy before editing; prefer a stable paragraph ID when available. With positional paths, verify the expected text and location on each edit, especially after an insertion or deletion. For tables, check the intended row and cell. Apply final wording, not review-only `<del>/<ins>` markup, rationale, or pending checks.

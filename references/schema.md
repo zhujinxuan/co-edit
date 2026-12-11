@@ -1,4 +1,4 @@
-# Co-edit v1 schema
+# Co-edit v2 schema and local API
 
 `coedit.json`, hunk files, and `state.json` are UTF-8 JSON stored in the task's workspace. They have separate purposes: the manifest defines the review, hunks contain the authored content, and state stores reviewer decisions. The examples below are files in the same workspace.
 
@@ -66,7 +66,10 @@ Save the following as `hunks/main.json` for the example manifest above:
 | `source`, `source_html` | Optional text paragraph or array of text paragraphs for `source`; optional basic formatting markup for `source_html`. Source text is escaped; source HTML only retains allowlisted formatting elements and strips their attributes. When present together, the renderer appends inline text and HTML after the anchored source. |
 | `notes` | Optional array of plain-text editorial notes. |
 | `proposal`, `proposals` | `proposal` feeds the lane whose ID is `proposal`; `proposals` maps proposal column IDs to bodies, taking precedence over `proposal` when it is an object. See [body syntax](#proposals-and-figures). |
-| `para_id`, `anchor_meta` | Optional reserved metadata, preserved as supplied. Prefer a paragraph ID string and a JSON object respectively. In v1 neither field resolves an anchor, changes context, nor writes back to Word. Put these fields on the hunk, not inside an anchor object. |
+| `para_id`, `anchor_meta` | Optional reserved metadata, preserved as supplied. Prefer a paragraph ID string and a JSON object respectively. Neither field resolves an anchor, changes context, or writes back to Word. Put these fields on the hunk, not inside an anchor object. |
+| `round` | Optional positive integer (default `1`); increment after revising the hunk in response to a push. |
+| `agent_reply` | Optional plain-text summary of the latest revision (default empty). |
+| `reply_history` | Optional array of prior feedback entries (default empty). Each entry requires a positive integer `round` and a string `reply`; `comment` and `at` are optional strings (default empty). Record the delivered comment and, if known, its timestamp. The card displays the history in array order under `查看历史轮次`. |
 
 ### DOCX anchors
 
@@ -80,7 +83,40 @@ Each kind is numbered separately starting at 1. Rows are also 1-based, and list 
 
 ### Proposals and figures
 
-Each proposal body is a paragraph string or an ordered array of paragraph strings and figure objects. `null`, a missing proposal, or an empty array can leave a lane empty. Bare `<del>…</del>` and `<ins>…</ins>` in proposal strings are the only interpreted tags; attribute-bearing and other tags are escaped. A string beginning with a bracketed label such as `【待核】` or `【不入正文】` goes in the pending-check callout rather than the proposal wording.
+Each proposal body is a string or an ordered array of paragraph strings, table blocks, and figure blocks. `null`, a missing proposal, or an empty array can leave a lane empty. Bare `<del>…</del>` and `<ins>…</ins>` are the only interpreted tags in prose and table text; attribute-bearing and other tags are escaped. A paragraph starting with a `【待…】` label or a `【…不入正文…】` label goes in a pending-check callout, not in the replacement wording.
+
+**Full-Draft Authoring Rule:** Include the complete revised paragraphs and tables in each offered proposal, including all rows and cells. Do not substitute “同表 X” or “同步更新为……” for a full draft; put explanations in `notes`.
+
+### Proposal tables
+
+Put a block with `"type": "table"` in the proposal array. `caption` is an optional string; `headers` is an array of header strings and `rows` is an array of arrays of cell strings (omitted arrays default to `[]`). Use `<del>` and `<ins>` directly in cells to show edits without losing the rest of the table.
+
+```json
+[
+  {
+    "type": "table",
+    "caption": "Access inspections",
+    "headers": ["Route", "Frequency"],
+    "rows": [
+      ["North", "<del>Monthly</del><ins>Weekly</ins>"],
+      ["South", "Quarterly"]
+    ]
+  }
+]
+```
+
+Alternatively, use one string per line of a Markdown pipe table: a header, a separator, then contiguous data rows. Use opening and closing `|` on every line and at least two `-` per separator cell (optional edge `:`); the separator must match the header width. Supply the same number of cells in every row: the parser pads short rows and drops cells beyond the header width. Use a structured block if a cell needs a literal pipe. The same cell diff tags work in both forms, which render as `.proposal-table` in the proposal lane and in revision-linked context previews.
+
+```json
+[
+  "| Route | Frequency |",
+  "| --- | --- |",
+  "| North | <del>Monthly</del><ins>Weekly</ins> |",
+  "| South | Quarterly |"
+]
+```
+
+### Proposal figures
 
 ```json
 [
@@ -91,7 +127,7 @@ Each proposal body is a paragraph string or an ordered array of paragraph string
 ]
 ```
 
-`type` must be `figure`; `src` must point to an existing GIF, JPEG, PNG, SVG, or WebP via `assets/<relative-file>` or `mounts/<alias>/<relative-file>`. `alt` and `caption` are optional plain text. Declare mounts in the manifest and use `/` between path components. Files must resolve inside the named root, including after symlink resolution. Direct paths and remote URLs are not figure sources.
+A figure block has `"type": "figure"` and a `src` pointing to an existing GIF, JPEG, PNG, SVG, or WebP via `assets/<relative-file>` or `mounts/<alias>/<relative-file>`. `alt` and `caption` are optional plain text. Declare mounts in the manifest and use `/` between path components. Files must resolve inside the named root, including after symlink resolution. Direct paths and remote URLs are not figure sources.
 
 By default, extracted DOCX images are written to workspace `assets/` with content-hash names, and existing proposal figures are referenced without copying. `render` uses URLs relative to the output HTML where possible, including for mounts; on Windows, cross-volume references become `file:` URLs. `render --inline-assets` embeds the supported images instead. Served pages always use workspace-scoped asset URLs.
 
@@ -100,7 +136,7 @@ By default, extracted DOCX images are written to workspace `assets/` with conten
 | Field | Meaning |
 | --- | --- |
 | `schema` | Required for API writes: `"coedit-state/v1"`. |
-| `items` | Required object keyed by hunk ID. A browser snapshot includes each rendered hunk; each item is an object with the text fields below. |
+| `items` | Required object keyed by hunk ID. A browser snapshot includes each rendered hunk; each item is an object with the decision fields and optional watermarks below. |
 | `workspace_id` | Effective workspace slug, included by the browser. |
 | `source_sha256` | Baseline file SHA-256 as a hex string; `""` for text-only. Included by the browser. |
 | `review_revision` | Full deterministic SHA-256 hex digest, included by the browser (the page displays its first 12 characters). Covers the baseline SHA-256 string, the parsed manifest serialized with sorted keys, and the raw file-backed hunk JSON bytes in group order. Inline hunks are part of the manifest. `state.json`, asset bytes, and separately loaded history bytes are not inputs. |
@@ -118,9 +154,23 @@ Example of an `items` value:
 - `choice`: empty string (no choice), a proposal column ID, `__keep_source__` (`保留原文`), or `__custom__` (`按批注另写`). The UI exposes choices only when there are multiple proposal columns.
 - `comment`: free text; empty string by default.
 
-The server validates `schema`, the `items` object and the types of these three fields when present; it does not enforce decision enums, ID membership, or a revision match. A save atomically replaces the complete workspace state file (last write wins; no merge, history, or compare-and-swap). Before the first save, the state endpoint returns `{"schema":"coedit-state/v1","items":{}}`. For reliable handoff, wait for the saved indicator or export JSON; served edits are debounced.
+Optional per-hunk watermarks:
 
-A served page enables editing, JSON import/export and wake only after reading saved state. If the read fails, repair the state file or restore service and use `重试读取审阅状态`; the page does not save defaults over unread state. Matching hunk IDs retain their fields even across review revisions, and the next save stamps the snapshot with the page's current revision. Offline browser drafts are also scoped to the revision. JSON import applies matching IDs without comparing revision or baseline hashes, and accepts legacy `tender-review-comments/v1` with a `comments` array of `{ "id": "…", "text": "…" }` rows. Served imports save to disk. The hashes identify the snapshot's review inputs; they do not attest to when individual decisions were made.
+| Field | Meaning |
+| --- | --- |
+| `pushed_at` | ISO 8601 UTC timestamp of the last successful delivery. |
+| `pushed_hunk_hash` | Hunk hash captured when the server read the draft for that push. |
+| `pushed_round` | Integer hunk round captured for that push. |
+| `pushed_comment` | Exact comment string read from saved state and delivered in the wake, including whitespace, or `""` if absent. The browser records it from the successful send receipt, not from the textarea after delivery. |
+| `ack_hunk_hash` | Hunk hash recorded when the reviewer explicitly approves the displayed draft or clicks `确认此版本` to reconfirm it. |
+
+The server validates `schema`, the `items` object and the field types when present (`pushed_round` is an integer, not a boolean; the other item fields above are strings). It does not enforce decision enums, ID membership, or a revision match. A save atomically replaces the complete workspace state file (last write wins; no merge, history, or compare-and-swap). Before the first save, the state endpoint returns `{"schema":"coedit-state/v1","items":{}}`. For reliable handoff, wait for the saved indicator or export JSON; served edits are debounced.
+
+A served page enables editing, JSON import/export and wake only after reading saved state. If the read fails, repair the state file or restore service and use `重试读取审阅状态`; the page does not save defaults over unread state. Matching hunk IDs can retain decisions across revisions, and JSON import does not check revision or baseline hashes. Offline browser drafts are scoped to the revision. Imports also accept `tender-review-comments/v1` with a `comments` array of `{ "id": "…", "text": "…" }` rows. Served imports save to disk.
+
+**Approval is version-specific:** for writeback, require `status: "approved"` and `ack_hunk_hash` equal to the current hunk hash. Neither a carried `approved` status nor `review_revision` attests to approval of the current content. Marking the item non-approved removes the acknowledgement in the browser. A successful new push clears the previous acknowledgement unless the reviewer changed it during delivery.
+
+With no `pushed_at` the push badge is idle. It shows waiting when the hunk hash still matches the pushed hash and the round has not advanced. After a hash change or round advance, it shows replied until `ack_hunk_hash` matches the current hunk hash. An updated card can archive and clear a nonblank comment only while its textarea is unfocused and still exactly equals `pushed_comment`; clearing also resets `revise` to `pending`. The agent writes the hunk file, not these reviewer-owned fields.
 
 ## Local HTTP interface
 
@@ -132,12 +182,72 @@ Use the URL printed by `serve` (loopback `127.0.0.1`; `--port 0` is the default)
 | `GET /w/<name>/assets/<rel>` or `/w/<name>/mounts/<alias>/<rel>` | Local or mounted file, read-only; missing or out-of-root targets return `404`. |
 | `GET /w/<name>/api/state` | Saved state from that workspace, or the empty state above. Unreadable or invalid saved state returns `500`. |
 | `POST /w/<name>/api/state` | Replace that workspace's state with a `coedit-state/v1` object; success returns `{"ok":true,"path":"<absolute state.json path>"}`. |
-| `GET /w/<name>/api/context` | Read adjacent baseline body elements, with overlapping hunk proposals. See query below. |
-| `GET /w/<name>/api/events` | SSE emits `event: reload` on manifest/hunk file fingerprint changes, not for `state.json` or another mount. The page shows a reload banner; it does not auto-reload. |
-| `GET /api/live-push/sessions` or `/w/<name>/api/live-push/sessions` | Discovery reports `hub_online`, `sessions`, and an optional `warning` or `error` on degraded access. Session objects include `session_id`, `harness`, and optional `title` and `cwd`. |
-| `POST /w/<name>/api/live-push/send` | Body requires a nonblank `session_id`; optional `harness` is `omp` or `antigravity`. Reads the already saved workspace state and wakes the target with a Chinese digest of non-default decisions and comments, workspace path and state path. Returns `{"ok":true}` on successful delivery. The page flushes state first; the endpoint itself does not save. |
+| `GET /w/<name>/api/context` | Read adjacent baseline body elements with overlapping hunk proposals. See [DOCX context](#docx-context). |
+| `GET /w/<name>/api/hunks?ids=id1,id2` | Read patchable hunk content. See [response and errors](#hunk-patch-response). |
+| `GET /w/<name>/api/events` | Subscribe to workspace and Hub changes. See [SSE events](#sse-events). |
+| `GET /api/live-push/sessions` or `/w/<name>/api/live-push/sessions` | Return the shared discovery snapshot (`hub_online`, `hub_pid` as an integer or `null`, `sessions`, and optional `warning` or `error`). Sessions have `session_id`, `harness`, and optional `title` and `cwd`. Add `?refresh=1` to probe the Hub immediately and update the shared cache. |
+| `POST /w/<name>/api/live-push/send` | Deliver feedback for one hunk. Requires nonblank `session_id` and `hunk_id`; optional `harness` is `omp` or `antigravity`. Missing/invalid parameters return `400`; an unknown hunk ID returns `404`. See [send receipt](#single-hunk-wake). |
 
 The Hub runs on `127.0.0.1:$LIVE_PUSH_PORT` (default `17321`). The server reads `$LIVE_PUSH_HOME/token` (default `~/.live-push/token`) locally; the token is not part of the workspace schema or browser API.
+
+One background poller shares the discovery cache across mounts. When the Hub is reachable, reports its PID, and provides a usable session list, the poller announces each missing configured session once per session ID and Hub PID. A manual ID entered in the page is only verified on demand when sent.
+
+### Single-hunk wake
+
+The page flushes state before sending. The endpoint reads the saved decision, choice, and comment for the requested hunk; it does not save state. The digest includes only that hunk's feedback, workspace and state paths, review revision, and the exact target JSON path (the manifest for an inline hunk). It instructs the agent to update only that hunk and publish its next round atomically. A `200` receipt confirms Hub delivery, not completion of the revision:
+
+```json
+{
+  "ok": true,
+  "hunk_id": "scope-01",
+  "pushed_at": "2026-01-02T03:04:05+00:00",
+  "pushed_hunk_hash": "<sha256>",
+  "pushed_round": 1,
+  "pushed_comment": "Specify which roads."
+}
+```
+
+The browser merges the receipt's watermarks into current review state without replacing edits made during delivery.
+
+### Hunk patch response
+
+`ids` is a single comma-separated list. Percent-encode each ID individually, then join with literal commas. Missing or empty IDs return `400`, unknown IDs return `404`, and an optional `structure` parameter that does not match the current structural fingerprint returns `409`.
+
+```json
+{
+  "review_revision": "<sha256>",
+  "hunks": {
+    "scope-01": {
+      "hunk_hash": "<sha256>",
+      "round": 2,
+      "agent_reply": "Named the two access roads.",
+      "reply_history": [],
+      "lanes": {
+        "source": "<p>Inspect access roads monthly.</p>",
+        "notes": "<aside class=\"editor-note\"><p>State when the seasonal schedule applies.</p></aside>",
+        "scheme_1": "<div class=\"proposal-text\"><p>Inspect the north and south access roads monthly during the rainy season.</p></div>",
+        "scheme_2": "<div class=\"proposal-text\"><p>During the rainy season, inspect all access roads once per month.</p></div>"
+      },
+      "status_badge": ""
+    }
+  }
+}
+```
+
+`hunk_hash` hashes the normalized hunk content, including round and reply fields, not reviewer state. `lanes` maps configured source, notes and proposal column IDs to rendered inner HTML; it excludes the comment lane. `status_badge` is rendered HTML for the optional author-supplied hunk status, not the review decision.
+
+### SSE events
+
+The event stream sends named events with JSON in `data:`. It ignores `state.json` writes and changes in other workspace mounts.
+
+| Event | Data and timing |
+| --- | --- |
+| `event: sessions` | Discovery snapshot on connect and whenever the shared snapshot changes. The browser updates the options without overwriting manual session ID input. |
+| `event: workspace` | On connect or reconnect, `{ "review_revision": "…", "structural_fingerprint": "…", "hunk_hashes": { "scope-01": "…" } }` for reconciliation. |
+| `event: hunks_updated` | `{ "hunk_ids": ["scope-01"], "review_revision": "…" }` when hunk hashes change without a structural change. The browser requests `/api/hunks` and patches only the changed cards in place, leaving the other cards and expanded context intact. |
+| `event: reload` | `{ "reason": "structure" }` when a structural change or unreadable review prevents a patch. The browser shows a reload banner rather than reloading itself. |
+
+### DOCX context
 
 **Context query:** `?direction=after&anchor_index=2&count=3` counts from an exclusive, 1-based cursor in the *mixed* sequence of top-level paragraphs and tables in document order. This is not the number in `/body/p[n]` or `/body/tbl[n]` if the types are interleaved. `direction` is `before` or `after`; `count` defaults to `3` and ranges from `1` to `20`. Invalid parameters or cursors return `400`. A valid query in a text-only workspace returns an empty window.
 

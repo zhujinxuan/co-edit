@@ -1531,15 +1531,14 @@ def _split_md_row(line: str) -> list[str] | None:
     stripped = line.strip()
     if not stripped.startswith("|") or not stripped.endswith("|") or len(stripped) < 3:
         return None
-    cells = [cell.strip() for cell in stripped[1:-1].split("|")]
-    return cells if cells else None
+    return [cell.strip() for cell in stripped[1:-1].split("|")]
 
 
 def _is_md_separator(line: str, expected_cols: int) -> bool:
     cells = _split_md_row(line)
     if cells is None or len(cells) != expected_cols:
         return False
-    return all(bool(_MD_SEP_CELL.match(c)) for c in cells)
+    return all(_MD_SEP_CELL.fullmatch(cell) is not None for cell in cells)
 
 
 def _render_proposal_table(table: ProposalTable) -> str:
@@ -1581,11 +1580,19 @@ def render_proposal_body(values: list[str | ProposalFigure | ProposalTable]) -> 
             continue
         # Detect consecutive Markdown pipe-table rows: header + separator + body rows
         header_cells = _split_md_row(value)
-        if header_cells is not None and i + 1 < n and isinstance(values[i + 1], str) and _is_md_separator(values[i + 1], len(header_cells)):
+        if (
+            header_cells is not None
+            and i + 1 < n
+            and isinstance(separator := values[i + 1], str)
+            and _is_md_separator(separator, len(header_cells))
+        ):
             rows: list[tuple[str, ...]] = []
             j = i + 2
-            while j < n and isinstance(values[j], str):
-                row_cells = _split_md_row(values[j])
+            while j < n:
+                row = values[j]
+                if not isinstance(row, str):
+                    break
+                row_cells = _split_md_row(row)
                 if row_cells is None:
                     break
                 if len(row_cells) < len(header_cells):
