@@ -363,11 +363,13 @@ class WorkspaceServerTests(unittest.TestCase):
         self.assertEqual(result["sessions"], [])
         self.assertTrue(result["warning"])
         self.assertEqual(requests.get_nowait(), ("/healthz", None, None))
-        status, _, body = self.request("POST", "/w/review/api/live-push/send", {"session_id": "manual"})
+        status, _, body = self.request("POST", "/w/review/api/live-push/send", {
+            "session_id": "manual", "hunk_id": "intro",
+        })
         self.assertEqual((status, json.loads(body)["ok"]), (503, False))
         self.assertTrue(requests.empty())
 
-    def test_each_workspace_wakes_its_own_target_with_its_latest_saved_review(self) -> None:
+    def test_each_workspace_wakes_its_own_target_with_one_saved_hunk(self) -> None:
         token = "test-server-side-secret"
         (self.root / "token").write_text(token, encoding="utf-8")
         responses = {"/send": (200, {"ok": True, "request_id": token})}
@@ -377,12 +379,19 @@ class WorkspaceServerTests(unittest.TestCase):
             "south": (self.second, "fallback-session", "antigravity", "南区批注"),
         }
         manifest = self.first / "coedit.json"
+        for directory, _, _, _ in cases.values():
+            write_json(directory / "sections/revisions.json", [
+                {"id": "intro", "title": "Target opening", "proposal": "Full proposal", "round": 3},
+                {"id": "other-hunk", "title": "Excluded title", "proposal": "Excluded draft"},
+            ])
         write_json(manifest, {**json.loads(manifest.read_text(encoding="utf-8")), "session_id": "north-session"})
         self.start(f"north={self.first}", f"south={self.second}", default_session_id="fallback-session")
+        configs = {}
         for name, (_, target, _, comment) in cases.items():
             status, _, page = self.request("GET", f"/w/{name}/")
             self.assertEqual(status, 200)
             self.assertNotIn(token.encode(), page)
+            configs[name] = get_config(page.decode())
             [manual] = [
                 attrs for attrs in ReviewMarkup(page.decode()).attributes("input")
                 if attrs.get("id") == "push-session-manual"
@@ -391,17 +400,24 @@ class WorkspaceServerTests(unittest.TestCase):
             for version in ("过期批注", comment):
                 state = {"schema": "coedit-state/v1", "items": {
                     "intro": {"status": "revise", "choice": "__keep_source__", "comment": version},
+                    "other-hunk": {"status": "revise", "choice": "", "comment": "不得放入推送"},
                     "untouched": {"status": "pending", "choice": "", "comment": " "},
                 }}
                 self.assertEqual(self.request("POST", f"/w/{name}/api/state", state)[0], 200)
 
         def send(name: str) -> tuple[int, dict[str, str], bytes]:
             _, target, harness, _ = cases[name]
-            return self.request("POST", f"/w/{name}/api/live-push/send", {"session_id": target, "harness": harness})
+            return self.request("POST", f"/w/{name}/api/live-push/send", {
+                "session_id": target, "harness": harness, "hunk_id": "intro",
+            })
 
         with ThreadPoolExecutor(max_workers=2) as pool:
-            for status, _, body in pool.map(send, cases):
-                self.assertEqual((status, json.loads(body)["ok"]), (200, True))
+            for name, (status, _, body) in zip(cases, pool.map(send, cases), strict=True):
+                result = json.loads(body)
+                self.assertEqual((status, result["ok"], result["hunk_id"]), (200, True, "intro"))
+                self.assertEqual((result["pushed_round"], result["pushed_comment"]), (3, cases[name][3]))
+                self.assertRegex(result["pushed_hunk_hash"], r"^[0-9a-f]{64}$")
+                self.assertRegex(result["pushed_at"], r"^\d{4}-\d\d-\d\dT.*\+00:00$")
                 self.assertNotIn(token.encode(), body)
         sent = {}
         for _ in cases:
@@ -415,16 +431,28 @@ class WorkspaceServerTests(unittest.TestCase):
             self.assertEqual((payload["deliver_as"], payload["harness"]), ("auto", harness))
             digest = payload["message"]
             for text in (f"工作区：{name}", str(directory.resolve()), str(directory.resolve() / "state.json"),
-                         "需修改", "保留原文", comment):
+                         str(directory.resolve() / "sections/revisions.json"), configs[name]["review_revision"],
+                         "Target opening", "需修改", "保留原文", comment, "agent_reply", "round", "仅修订", "完整", "原子"):
                 self.assertIn(text, digest)
-            for text in ("过期批注", "untouched", "南区批注" if name == "north" else "北区批注"):
+            for text in ("过期批注", "other-hunk", "Excluded title", "不得放入推送", "untouched",
+                         "南区批注" if name == "north" else "北区批注"):
                 self.assertNotIn(text, digest)
 
-        for invalid in ({}, {"session_id": " "}, {"session_id": 123}, {"session_id": "valid", "harness": []}):
-            self.assertEqual(self.request("POST", "/w/north/api/live-push/send", invalid)[0], 400)
+        for invalid in ({}, {"session_id": "valid"}, {"session_id": "valid", "hunk_id": " "},
+                        {"session_id": "valid", "hunk_id": 123}, {"session_id": " ", "hunk_id": "intro"},
+                        {"session_id": 123, "hunk_id": "intro"},
+                        {"session_id": "valid", "hunk_id": "intro", "harness": []}):
+            status, _, body = self.request("POST", "/w/north/api/live-push/send", invalid)
+            self.assertEqual((status, json.loads(body)["ok"]), (400, False))
+        status, _, body = self.request("POST", "/w/north/api/live-push/send", {
+            "session_id": "valid", "hunk_id": "unknown",
+        })
+        self.assertEqual((status, json.loads(body)["ok"]), (404, False))
         self.assertTrue(requests.empty())
 
-        status, _, body = self.request("POST", "/w/north/api/live-push/send", {"session_id": " pasted-session "})
+        status, _, body = self.request("POST", "/w/north/api/live-push/send", {
+            "session_id": " pasted-session ", "hunk_id": "intro",
+        })
         self.assertEqual((status, json.loads(body)["ok"]), (200, True))
         path, _, payload = requests.get_nowait()
         self.assertEqual(path, "/send")
@@ -438,22 +466,27 @@ class WorkspaceServerTests(unittest.TestCase):
         self.assertNotIn(token.encode(), body)
         self.assertNotIn(b"private Hub detail", body)
 
-    def test_saved_feedback_can_wake_an_agent_without_renderable_proposal_figures(self) -> None:
+    def test_unreadable_review_inputs_never_wake_the_agent(self) -> None:
         (self.root / "token").write_text("test-token", encoding="utf-8")
         requests = self.start_hub({"/send": (200, {"ok": True})})
+        self.start(self.first)
+        route = "/w/review/api/live-push/send"
+        target = {"session_id": "target", "hunk_id": "intro"}
+        write_json(self.first / "state.json", {"schema": "invalid"})
+        status, _, body = self.request("POST", route, target)
+        self.assertEqual((status, json.loads(body)["ok"]), (500, False))
+        self.assertTrue(requests.empty())
+
         write_json(self.first / "sections/revisions.json", [{
             "id": "intro", "title": "Draft opening", "proposal": [{"type": "figure", "src": "assets/missing.png"}],
         }])
-        self.start(self.first)
-        self.assertEqual(self.request("GET", "/w/review/")[0], 500)
         state = {"schema": "coedit-state/v1", "items": {"intro": {"comment": "Ready for another draft"}}}
         self.assertEqual(self.request("POST", "/w/review/api/state", state)[0], 200)
-        status, _, body = self.request("POST", "/w/review/api/live-push/send", {"session_id": "target"})
-        self.assertEqual((status, json.loads(body)["ok"]), (200, True))
-        _, _, wake = requests.get_nowait()
-        assert wake is not None
-        self.assertIn("Draft opening", wake["message"])
-        self.assertIn("Ready for another draft", wake["message"])
+        status, _, body = self.request("POST", route, target)
+        self.assertEqual((status, json.loads(body)["ok"]), (500, False))
+        self.assertNotIn("pushed_hunk_hash", json.loads(body))
+        self.assertEqual(json.loads(self.request("GET", "/w/review/api/state")[2]), state)
+        self.assertTrue(requests.empty())
 
     def test_concurrent_state_requests_read_whole_snapshots_and_do_not_cross_workspaces(self) -> None:
         self.start(f"north={self.first}", f"south={self.second}")

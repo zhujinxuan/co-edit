@@ -7,6 +7,7 @@ import mimetypes
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from shutil import copyfileobj
@@ -22,12 +23,13 @@ from .assets import normalize_asset_mounts, resolve_asset_reference
 from .ui_template import render_launcher
 from .workspace import (
     DEFAULT_CONTEXT_COUNT,
+    WorkspaceSnapshot,
     atomic_write_json,
     checked_workspace_slug,
     group_file_path,
     load_context,
-    load_wake_metadata,
     load_workspace,
+    load_workspace_snapshot,
     manifest_path,
     manifest_workspace_slug,
     read_json,
@@ -86,6 +88,16 @@ class WorkspaceMount:
             default_session_id=default_session_id,
             workspace_name=self.name,
             url_prefix=self.url_prefix,
+        )
+
+    def snapshot(self) -> WorkspaceSnapshot:
+        return load_workspace_snapshot(
+            self.directory,
+            assets_dir=self.assets_dir,
+            assets_url_prefix=f"{self.url_prefix}/assets",
+            mounts_url_prefix=f"{self.url_prefix}/mounts",
+            server_mode=True,
+            workspace_name=self.name,
         )
 
     def read_state(self) -> dict:
@@ -404,23 +416,40 @@ class WorkspaceRequestHandler(BaseHTTPRequestHandler):
         if not isinstance(session_id, str) or not session_id.strip():
             self._send_json(400, {"ok": False, "error": "session_id is required"})
             return
+        hunk_id = payload.get("hunk_id")
+        if not isinstance(hunk_id, str) or not hunk_id.strip():
+            self._send_json(400, {"ok": False, "error": "hunk_id is required"})
+            return
         harness = payload.get("harness")
         if harness is not None and harness not in live_push.HUB_HARNESSES:
             self._send_json(400, {"ok": False, "error": "unsupported live-push harness"})
             return
         try:
-            meta = load_wake_metadata(mount.directory, mount.name)
-            message = live_push.format_push_message(mount.directory, mount.state_path, meta, mount.read_state())
+            snapshot = mount.snapshot()
+            hunk = snapshot.hunks.get(hunk_id)
+            if hunk is None:
+                self._send_json(404, {"ok": False, "error": "找不到目标 hunk"})
+                return
+            review = mount.read_state()["items"].get(hunk_id, {})
+            message = live_push.format_hunk_push_message(mount.directory, mount.state_path, snapshot, hunk_id, review)
             code, response = live_push.live_push_send(
                 session_id=session_id.strip(),
                 message=message,
-                title=f"co-edit: {meta['title']}",
+                title=f"co-edit: {snapshot.title}",
                 harness=harness,
             )
         except (OSError, ValueError, KeyError, TypeError, BadZipFile, ParseError):
-            self._send_json(500, {"ok": False, "error": "无法读取工作区审阅状态"})
-        else:
-            self._send_json(code, response)
+            self._send_json(500, {"ok": False, "error": "无法读取工作区或已保存的审阅状态，未推送"})
+            return
+        if code == 200:
+            response.update(
+                hunk_id=hunk_id,
+                pushed_at=datetime.now(timezone.utc).isoformat(),
+                pushed_hunk_hash=hunk["hunk_hash"],
+                pushed_round=hunk["round"],
+                pushed_comment=review.get("comment", ""),
+            )
+        self._send_json(code, response)
 
     def do_POST(self) -> None:
         if not self._local_request():

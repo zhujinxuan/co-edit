@@ -6,6 +6,10 @@ import json
 import os
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .workspace import WorkspaceSnapshot
 
 HUB_HARNESSES = ("omp", "antigravity")
 
@@ -124,42 +128,32 @@ def live_push_send(session_id: str, message: str, title: str, harness: str | Non
     return 502, {"ok": False, "error": _UNREACHABLE}
 
 
-def format_push_message(workspace_dir: Path, state_path: Path, meta: dict, state: dict) -> str:
-    items = state.get("items") or {}
-    hunk_titles = meta.get("hunk_titles") or {}
-    col_labels = {c["id"]: c["label"] for c in meta.get("columns", [])}
-    status_zh = {"pending": "待审阅", "approved": "已同意", "revise": "需修改", "hold": "搁置"}
-
-    lines = [
-        f"[co-edit 审阅反馈] {meta.get('title', workspace_dir.name)}",
-        f"工作区：{meta['workspace_id']}",
+def format_hunk_push_message(
+    workspace_dir: Path, state_path: Path, snapshot: WorkspaceSnapshot, hunk_id: str, review: dict,
+) -> str:
+    hunk = snapshot.hunks[hunk_id]
+    hunk_path = hunk["group_file"] or snapshot.manifest_path
+    round_number = hunk["round"]
+    status = review.get("status") or "pending"
+    status_label = {"pending": "待审阅", "approved": "已同意", "revise": "需修改", "hold": "搁置"}.get(status, status)
+    choice = review.get("choice", "")
+    choice_label = {"__keep_source__": "保留原文", "__custom__": "按批注另写"}.get(choice)
+    if choice_label is None:
+        choice_label = next((col["label"] for col in snapshot.columns if col["id"] == choice), choice)
+    return "\n".join([
+        f"[co-edit 单条审阅反馈] {snapshot.title}",
+        f"工作区：{snapshot.workspace_id}",
         f"工作区路径：{workspace_dir}",
         f"状态文件：{state_path}",
+        f"审阅版本：{snapshot.review_revision}",
+        f"目标 hunk 文件：{hunk_path}",
+        f"目标 hunk：`{hunk_id}`（{hunk['title']}） · 第 {round_number} 轮",
+        f"状态：{status_label}（{status}）",
+        f"选定方案：{choice_label}（{choice}）" if choice else "选定方案：无",
+        f"批注：{review.get('comment', '')}",
         "",
-    ]
-    active_count = 0
-    for hid, row in items.items():
-        st = row.get("status", "pending")
-        ch = row.get("choice", "")
-        cmt = (row.get("comment") or "").strip()
-        if st == "pending" and not ch and not cmt:
-            continue
-        active_count += 1
-        title = hunk_titles.get(hid, hid)
-        parts = [f"- `{hid}` ({title})：[{status_zh.get(st, st)}]"]
-        if ch:
-            ch_label = {"__keep_source__": "保留原文", "__custom__": "按批注另写"}.get(ch, col_labels.get(ch, ch))
-            parts.append(f"选定={ch_label}")
-        if cmt:
-            parts.append(f"批注：{cmt}")
-        lines.append(" ｜ ".join(parts))
-
-    if active_count == 0:
-        lines.append("（目前尚未填写具体批注或状态变更，请检查 state.json。）")
-    else:
-        lines.append("")
-        lines.append(
-            "请读取上述 state.json，按批注和选定方案更新 hunks/*.json"
-            "（页面会自动提示刷新），待我确认后再回写 .docx。"
-        )
-    return "\n".join(lines)
+        f"请读取目标文件并仅修订 `{hunk_id}`，以本消息的审阅意见为准，不要修改其他 hunk 或 state.json。",
+        "在 proposal 中提供完整修订段落及逐行逐格可核对的完整表格，不要用摘要或占位说明。",
+        f"将 round 从 {round_number} 增至 {round_number + 1}，写入简明的 agent_reply，可附加 reply_history，",
+        "并原子保存目标 JSON。待审阅者确认后再回写 .docx。",
+    ])

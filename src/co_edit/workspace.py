@@ -373,25 +373,6 @@ def _round_feedback(row: dict, where: str) -> dict:
     return {"round": round_number, "agent_reply": reply, "reply_history": normalized_history}
 
 
-def load_wake_metadata(workspace_dir: Path, workspace_id: str) -> dict:
-    """Read the labels for a wake digest without rendering sources or figures."""
-    manifest = read_manifest(workspace_dir)
-    hunk_titles: dict[str, str] = {}
-    proposal_keys: dict[str, None] = {}
-    for group in workspace_groups(workspace_dir, manifest):
-        rows, _, _ = _read_group(workspace_dir, group)
-        for row in rows:
-            hunk_id = str(row["id"])
-            hunk_titles[hunk_id] = str(row.get("title") or hunk_id)
-            _update_proposal_keys(proposal_keys, row)
-    return {
-        "workspace_id": workspace_id,
-        "title": str(manifest.get("title") or workspace_id),
-        "columns": _normalize_columns(manifest.get("columns"), list(proposal_keys), False),
-        "hunk_titles": hunk_titles,
-    }
-
-
 def load_workspace_snapshot(
     workspace_dir: Path,
     *,
