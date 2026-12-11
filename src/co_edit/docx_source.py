@@ -7,6 +7,8 @@ with externalized media asset support (avoiding base64 HTML bloat when desired).
 from __future__ import annotations
 
 from base64 import b64encode
+from collections.abc import Iterator
+from dataclasses import dataclass
 from hashlib import sha256
 from html import escape
 from pathlib import Path, PurePosixPath
@@ -59,7 +61,7 @@ def _at(elements: list[ET.Element], index: int, where: str) -> ET.Element:
     return elements[index - 1]
 
 
-def _indexed(elements: list[ET.Element], indices: list[int], where: str):
+def _indexed(elements: list[ET.Element], indices: object, where: str) -> Iterator[tuple[int, ET.Element]]:
     if not isinstance(indices, list) or not indices:
         raise ValueError(f"{where} must be a nonempty array of 1-based integers")
     seen: set[int] = set()
@@ -87,6 +89,14 @@ def _publish_image(path: Path, raw: bytes) -> None:
     finally:
         if tmp is not None:
             tmp.unlink(missing_ok=True)
+
+
+@dataclass(frozen=True)
+class AnchorSelection:
+    positions: list[int]
+    label: str
+    table_rows: list[tuple[int, ET.Element]] | None = None
+    table_scope: str = ""
 
 
 class WordSource:
@@ -146,11 +156,22 @@ class WordSource:
     def body_size(self) -> int:
         return len(self._body)
 
-    def anchor_positions(self, anchor: dict) -> list[int]:
-        """Translate a hunk anchor to one-based positions in mixed body order."""
-        if "p" in anchor:
-            return [self._positions["p", index] for index in anchor["p"]]
-        return [self._positions["tbl", anchor["tbl"]]]
+    def resolve_anchor(self, anchor: object, where: str) -> AnchorSelection:
+        """Validate a selector and resolve it in the mixed document order."""
+        if not isinstance(anchor, dict):
+            raise ValueError(f"{where} must be an object")
+        keys = set(anchor)
+        if keys == {"p"}:
+            indices = [index for index, _ in _indexed(self.paragraphs, anchor["p"], f"{where}.p")]
+            return AnchorSelection(
+                [self._positions["p", index] for index in indices], f"/body/p[{index_label(indices)}]",
+            )
+        if keys in ({"tbl"}, {"tbl", "rows"}):
+            index = anchor["tbl"]
+            table = _at(self.tables, index, f"{where}.tbl")
+            subset = (anchor["rows"], f"{where}.rows") if "rows" in anchor else None
+            return self._select_table(table, index, subset)
+        raise ValueError(f"{where} must select paragraphs via 'p' or a table via 'tbl' (+ optional 'rows')")
 
     def context_window(self, direction: str, anchor_index: int, count: int) -> tuple[list[dict], bool]:
         """Render up to count neighbors in document order, excluding the cursor."""
@@ -167,7 +188,7 @@ class WordSource:
             kind, index, node = self._body[position - 1]
             html = (
                 f"<p>{self.paragraph_html(node)}</p>"
-                if kind == "p" else self.render_table(node, index, {}, f"context[{position}]")
+                if kind == "p" else self._render_table(index, self._select_table(node, index))
             )
             result.append({"body_index": position, "anchor": f"/body/{kind}[{index}]", "html": html})
         return result, has_more
@@ -238,20 +259,26 @@ class WordSource:
             flush_text(underlined)
         return "".join(parts)
 
-    def render_table(self, table: ET.Element, table_index: int, anchor: dict, where: str) -> str:
+    def _select_table(self, table: ET.Element, index: int, subset: tuple[object, str] | None = None) -> AnchorSelection:
         rows = table.findall(W + "tr")
-        location = f"/body/tbl[{table_index}]"
-        if "rows" in anchor:
-            chosen = list(_indexed(rows, anchor["rows"], f"{where}.rows"))
+        label = f"/body/tbl[{index}]"
+        if subset is not None:
+            indices, where = subset
+            chosen = list(_indexed(rows, indices, where))
             selected = index_label([i for i, _ in chosen])
             omitted = "；未列行已省略" if len(chosen) != len(rows) else ""
             scope = f"显示原表第 {selected} 行（共 {len(rows)} 行{omitted}）"
+            label += f"（第 {selected} 行）"
         else:
             chosen = list(enumerate(rows, 1))
             scope = f"全表，共 {len(rows)} 行"
+        return AnchorSelection([self._positions["tbl", index]], label, chosen, scope)
+
+    def _render_table(self, table_index: int, selection: AnchorSelection) -> str:
+        location = f"/body/tbl[{table_index}]"
 
         rendered_rows: list[str] = []
-        for row_index, row in chosen:
+        for row_index, row in selection.table_rows or ():
             cells: list[str] = []
             for cell in row.findall(W + "tc"):
                 span = cell.find(f"{W}tcPr/{W}gridSpan")
@@ -270,25 +297,19 @@ class WordSource:
             f'<div class="source-block table-scroll" tabindex="0" role="region"'
             f' aria-label="原件表格 {location}">'
             f'<table class="source-table" data-source-table="{table_index}">'
-            f'<caption>原件表格 · {location} · {scope}</caption>'
+            f'<caption>原件表格 · {location} · {selection.table_scope}</caption>'
             f'<tbody>{"".join(rendered_rows)}</tbody></table></div>'
         )
 
-    def render_anchor(self, anchor: dict, where: str) -> str:
-        if not isinstance(anchor, dict):
-            raise ValueError(f"{where} must be an object")
-        keys = set(anchor)
-        if keys == {"p"}:
-            chosen = list(_indexed(self.paragraphs, anchor["p"], f"{where}.p"))
-            location = f"/body/p[{index_label([i for i, _ in chosen])}]"
-            content = "".join(
-                f'<p data-source-paragraph="{i}">{self.paragraph_html(p)}</p>' for i, p in chosen
-            )
-            return (
-                f'<figure class="source-block"><figcaption class="source-location">'
-                f'原件段落 · {location}</figcaption><blockquote class="source-quote">{content}</blockquote></figure>'
-            )
-        if keys in ({"tbl"}, {"tbl", "rows"}):
-            idx = anchor["tbl"]
-            return self.render_table(_at(self.tables, idx, f"{where}.tbl"), idx, anchor, where)
-        raise ValueError(f"{where} must select paragraphs via 'p' or a table via 'tbl' (+ optional 'rows')")
+    def render_anchor(self, selection: AnchorSelection) -> str:
+        if selection.table_rows is not None:
+            return self._render_table(self._body[selection.positions[0] - 1][1], selection)
+        parts = []
+        for position in selection.positions:
+            _, index, node = self._body[position - 1]
+            parts.append(f'<p data-source-paragraph="{index}">{self.paragraph_html(node)}</p>')
+        return (
+            '<figure class="source-block"><figcaption class="source-location">'
+            f'原件段落 · {selection.label}</figcaption><blockquote class="source-quote">'
+            f'{"".join(parts)}</blockquote></figure>'
+        )

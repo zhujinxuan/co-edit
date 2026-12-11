@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from .server import create_server
-from .workspace import atomic_write_json, load_workspace
+from .workspace import atomic_write_json, default_workspace_slug, load_workspace
 
 
 def cmd_init(args: argparse.Namespace) -> None:
@@ -38,7 +38,7 @@ def cmd_init(args: argparse.Namespace) -> None:
     columns.append({"id": "comment", "label": "我的批注", "role": "comment", "default_visible": True, "weight": 3})
 
     manifest = {
-        "workspace_id": ws.name,
+        "workspace_id": default_workspace_slug(ws),
         "title": args.title or ws.name,
         "intro": "在右下角「栏位控制」浮动面板中可随时开关原文、编辑评注或各对比方案栏位。",
         "baseline_docx": args.docx or "",

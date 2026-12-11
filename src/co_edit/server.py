@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import mimetypes
 import os
-import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,17 +21,32 @@ from . import live_push
 from .assets import normalize_asset_mounts, resolve_asset_reference
 from .ui_template import render_launcher
 from .workspace import (
+    DEFAULT_CONTEXT_COUNT,
     atomic_write_json,
+    checked_workspace_slug,
+    group_file_path,
     load_context,
+    load_wake_metadata,
     load_workspace,
     manifest_path,
+    manifest_workspace_slug,
     read_json,
     read_manifest,
     workspace_groups,
 )
 
-_WORKSPACE_NAME = re.compile(r"[a-zA-Z0-9_-]+")
 _STATE_SCHEMA = "coedit-state/v1"
+_MAX_CONTEXT_COUNT = 20
+
+
+def _valid_state(payload: object) -> bool:
+    if not isinstance(payload, dict) or payload.get("schema") != _STATE_SCHEMA:
+        return False
+    items = payload.get("items")
+    return isinstance(items, dict) and all(
+        isinstance(row, dict) and all(isinstance(row.get(key, ""), str) for key in ("status", "choice", "comment"))
+        for row in items.values()
+    )
 
 
 @dataclass(frozen=True)
@@ -71,9 +85,12 @@ class WorkspaceMount:
         # On Windows the destination cannot be replaced while our own reader has it open.
         with self._state_lock:
             try:
-                return read_json(self.state_path)
+                state = read_json(self.state_path)
             except FileNotFoundError:
                 return {"schema": _STATE_SCHEMA, "items": {}}
+        if not _valid_state(state):
+            raise ValueError("state.json must contain coedit-state/v1 review items")
+        return state
 
     def write_state(self, payload: dict) -> None:
         with self._state_lock:
@@ -82,15 +99,17 @@ class WorkspaceMount:
     def revision_files(self) -> tuple[tuple[Path, int, int], ...]:
         paths = {manifest_path(self.directory)}
         try:
-            manifest = read_manifest(self.directory)
-            for group in workspace_groups(self.directory, manifest):
-                if isinstance(group, dict) and "hunks" not in group and isinstance(group.get("file"), str):
-                    path = self.directory / group["file"]
-                    if path.name != "state.json" and not path.name.endswith((".tmp", ".tmp.json")):
-                        paths.add(path)
+            groups = workspace_groups(self.directory, read_manifest(self.directory))
         except (OSError, ValueError, TypeError):
             # The manifest itself is still tracked while an editor is replacing or fixing it.
-            pass
+            groups = []
+        for group in groups:
+            try:
+                path = group_file_path(self.directory, group)
+            except (KeyError, OSError, ValueError, TypeError):
+                continue
+            if path is not None and path.name != "state.json" and not path.name.endswith((".tmp", ".tmp.json")):
+                paths.add(path)
         fingerprint = []
         for path in sorted(paths):
             try:
@@ -99,12 +118,6 @@ class WorkspaceMount:
                 continue
             fingerprint.append((path, info.st_mtime_ns, info.st_size))
         return tuple(fingerprint)
-
-
-def _checked_name(name: object) -> str:
-    if not isinstance(name, str) or not _WORKSPACE_NAME.fullmatch(name):
-        raise ValueError(f"invalid workspace name {name!r}: use letters, numbers, '-' or '_'")
-    return name
 
 
 def _mount_workspaces(workspaces: Sequence[str | Path]) -> dict[str, WorkspaceMount]:
@@ -116,13 +129,13 @@ def _mount_workspaces(workspaces: Sequence[str | Path]) -> dict[str, WorkspaceMo
         if isinstance(argument, str):
             prefix, separator, suffix = argument.partition("=")
             if separator:
-                name = _checked_name(prefix)
+                name = checked_workspace_slug(prefix)
                 if not suffix:
                     raise ValueError(f"missing directory for workspace {name!r}")
                 path = suffix
         directory = Path(path).resolve()
         manifest = read_manifest(directory)
-        name = name or _checked_name(manifest.get("workspace_id", directory.name))
+        name = name or manifest_workspace_slug(directory, manifest)
         if name in mounts:
             raise ValueError(f"duplicate workspace name {name!r}")
         if directory in directories:
@@ -264,9 +277,9 @@ class WorkspaceRequestHandler(BaseHTTPRequestHandler):
             if direction not in ("before", "after"):
                 raise ValueError("direction must be before or after")
             anchor_index = int(query.get("anchor_index", [""])[0])
-            count = int(query.get("count", ["3"])[0])
-            if anchor_index < 1 or not 1 <= count <= 20:
-                raise ValueError("anchor_index must be positive and count must be between 1 and 20")
+            count = int(query.get("count", [str(DEFAULT_CONTEXT_COUNT)])[0])
+            if anchor_index < 1 or not 1 <= count <= _MAX_CONTEXT_COUNT:
+                raise ValueError(f"anchor_index must be positive and count must be between 1 and {_MAX_CONTEXT_COUNT}")
         except ValueError as exc:
             self._send_json(400, {"ok": False, "error": str(exc)})
             return
@@ -367,11 +380,7 @@ class WorkspaceRequestHandler(BaseHTTPRequestHandler):
         return payload
 
     def _save_state(self, mount: WorkspaceMount, payload: dict) -> None:
-        items = payload.get("items")
-        if payload.get("schema") != _STATE_SCHEMA or not isinstance(items, dict) or not all(
-            isinstance(row, dict) and all(isinstance(row.get(key, ""), str) for key in ("status", "choice", "comment"))
-            for row in items.values()
-        ):
+        if not _valid_state(payload):
             self._send_json(400, {"ok": False, "error": "expected coedit-state/v1 with review items"})
             return
         try:
@@ -393,7 +402,7 @@ class WorkspaceRequestHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": "unsupported live-push harness"})
             return
         try:
-            _, meta = mount.render()
+            meta = load_wake_metadata(mount.directory, mount.name)
             message = live_push.format_push_message(mount.directory, mount.state_path, meta, mount.read_state())
             code, response = live_push.live_push_send(
                 session_id=session_id.strip(),

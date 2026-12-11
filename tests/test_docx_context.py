@@ -12,8 +12,7 @@ from urllib.parse import urlencode
 from urllib.request import urlopen
 
 from co_edit.server import create_server
-from tests.test_core_cli import PNG, write_docx
-from tests.test_rich_proposals import ReviewMarkup
+from tests.test_core_cli import PNG, ReviewMarkup, write_docx
 from tests.test_workspace_server import write_json
 
 
@@ -85,14 +84,14 @@ class DocxContextTests(unittest.TestCase):
         for direction, index in (("before", 1), ("after", 4)):
             with self.subTest(direction=direction):
                 self.assertEqual(self.context(direction=direction, anchor_index=index), {
-                    "elements": [], "has_more": False,
+                    "elements": [], "has_more": False, "previews": {},
                 })
 
     def test_missing_baseline_is_empty_and_invalid_requests_report_400(self) -> None:
         self.configure([])
         self.start()
         self.assertEqual(self.context(name="text", direction="after", anchor_index=2), {
-            "elements": [], "has_more": False,
+            "elements": [], "has_more": False, "previews": {},
         })
         for params in (
             {"direction": "sideways", "anchor_index": 2},
@@ -112,12 +111,39 @@ class DocxContextTests(unittest.TestCase):
             {"id": "unrelated", "anchors": [{"p": [3]}], "proposal": "Unrelated"},
         ])
         self.start()
-        paragraph, table = self.context(direction="before", anchor_index=3)["elements"]
+        page = self.context(direction="before", anchor_index=3)
+        paragraph, table = page["elements"]
         self.assertEqual(paragraph["anchor"], "/body/p[1]")
-        self.assertEqual([revision["hunk_id"] for revision in paragraph["revisions"]], ["rewrite", "another"])
-        self.assertIn("<del>old</del> <ins>updated</ins>", paragraph["revisions"][0]["proposals"]["proposal"])
-        self.assertIn("Second reading", paragraph["revisions"][1]["proposals"]["proposal"])
+        self.assertEqual(paragraph["revisions"], ["rewrite", "another"])
+        self.assertIn("<del>old</del> <ins>updated</ins>", page["previews"]["rewrite"]["proposals"]["proposal"])
+        self.assertIn("Second reading", page["previews"]["another"]["proposals"]["proposal"])
         self.assertEqual(table["revisions"], [])
+
+    def test_context_returns_one_hunk_preview_for_separated_anchors(self) -> None:
+        self.configure([
+            {"id": "rewrite", "anchors": [{"p": [1]}, {"p": [2]}], "proposal": ["Combined rewrite"]},
+            {"id": "middle", "anchors": [{"tbl": 1}], "proposal": "Separate table revision"},
+        ])
+        self.start()
+        page = self.context(direction="before", anchor_index=4, count=3)
+        self.assertEqual([element["revisions"] for element in page["elements"]], [
+            ["rewrite"], ["middle"], ["rewrite"],
+        ])
+        preview = page["previews"]["rewrite"]
+        self.assertEqual(preview["anchors"], ["/body/p[1]", "/body/p[2]"])
+        self.assertEqual(preview["proposals"]["proposal"].count("<p>Combined rewrite</p>"), 1)
+        self.assertEqual(page["previews"]["middle"]["anchors"], ["/body/tbl[1]"])
+
+    def test_context_and_page_reject_the_same_invalid_anchors(self) -> None:
+        self.configure([])
+        self.start()
+        for anchor in ({"p": [True]}, {"p": [1, 1]}, {"tbl": 1, "rows": [False]}, {"tbl": 1, "x": 0}):
+            with self.subTest(anchor=anchor):
+                self.configure([{"id": "wrong", "anchors": [anchor], "proposal": "Not a valid edit"}])
+                self.assertEqual(self.get("/w/draft/")[0], 500)
+                self.assertIn("revisions[0].anchors[0]", self.context(
+                    status=500, direction="before", anchor_index=4,
+                )["error"])
 
     def test_multi_scheme_previews_keep_missing_schemes_and_table_overlaps_distinct(self) -> None:
         (self.docx / "assets").mkdir()
@@ -130,12 +156,14 @@ class DocxContextTests(unittest.TestCase):
             {"id": "table-b", "anchors": [{"tbl": 1, "rows": [3]}], "proposals": {"scheme-b": ["New last row"]}},
         ])
         self.start()
-        table = self.context(direction="after", anchor_index=1, count=1)["elements"][0]
+        page = self.context(direction="after", anchor_index=1, count=1)
+        table = page["elements"][0]
         self.assertEqual(table["anchor"], "/body/tbl[1]")
         self.assertIn("Omitted row", table["html"])  # Context shows the original whole table.
-        first, second = table["revisions"]
-        self.assertEqual(first["hunk_id"], "table-a")
-        self.assertEqual(second["hunk_id"], "table-b")
+        self.assertEqual(table["revisions"], ["table-a", "table-b"])
+        first, second = (page["previews"][hunk_id] for hunk_id in table["revisions"])
+        self.assertEqual(first["anchors"], ["/body/tbl[1]（第 1 行）"])
+        self.assertEqual(second["anchors"], ["/body/tbl[1]（第 3 行）"])
         self.assertIn("&lt;script&gt;no&lt;/script&gt;", first["proposals"]["scheme-a"])
         self.assertIn('src="/w/draft/assets/plot.png"', first["proposals"]["scheme-a"])
         self.assertIn("New header", first["proposals"]["scheme-b"])
@@ -155,20 +183,19 @@ class DocxContextTests(unittest.TestCase):
         html = data.decode()
         markup = ReviewMarkup(html)
         controls = [
-            (attrs["data-context-direction"], attrs["data-anchor-index"], "disabled" in attrs)
+            (attrs["data-context-direction"], attrs["data-anchor-index"])
             for attrs in markup.attributes("button") if "data-context-direction" in attrs
         ]
         self.assertEqual(controls, [
-            ("before", "2", False), ("after", "3", False),
-            ("before", "1", True), ("after", "1", False),
-            ("before", "4", False), ("after", "4", True),
+            ("before", "2"), ("after", "3"),
+            ("before", "1"), ("after", "1"),
+            ("before", "4"), ("after", "4"),
         ])
         self.assertEqual([
             attrs["data-context-mode"] for attrs in markup.attributes("button") if "data-context-mode" in attrs
         ], ["simple", "linked"])
-        for label in ("简洁上下文", "修订联动高亮", "向上展开", "向下展开", "收起", "已到文首", "已到文末"):
-            self.assertIn(label, html)
-        self.assertNotIn("data-context-direction", self.get("/w/text/")[1].decode().partition("<script>")[0])
+        text_markup = ReviewMarkup(self.get("/w/text/")[1].decode())
+        self.assertFalse(any("data-context-direction" in attrs for attrs in text_markup.attributes("button")))
 
     def test_static_docx_review_keeps_controls_and_explains_offline_context_limit(self) -> None:
         self.configure([{"id": "mixed", "anchors": [{"tbl": 1}], "proposal": "Offline rewrite"}])

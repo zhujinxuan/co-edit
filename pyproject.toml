@@ -53,7 +53,7 @@ modules = [
 ]
 
 [[tool.importlinter.contracts]]
-name = "Leaf modules never import CLI"
+name = "Leaf modules never import CLI or server"
 type = "forbidden"
 source_modules = [
     "co_edit.docx_source",
@@ -61,4 +61,5 @@ source_modules = [
 ]
 forbidden_modules = [
     "co_edit.cli",
+    "co_edit.server",
 ]

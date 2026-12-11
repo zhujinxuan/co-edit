@@ -479,7 +479,7 @@ APP_SCRIPT = r"""
   const columns = cfg.columns;
   const serverMode = Boolean(cfg.server_mode);
   const apiUrl = endpoint => `${cfg.url_prefix}/api/${endpoint}`;
-  const workspaceStorageKey = key => `coedit:${cfg.workspace_id}:${key}`;
+  const workspaceStorageKey = key => `coedit:${cfg.workspace_storage_id}:${cfg.workspace_id}:${key}`;
   const storageKey = workspaceStorageKey(`state:${cfg.review_revision.slice(0, 12)}`);
   const colPrefKey = workspaceStorageKey("columns");
   const dockPrefKey = workspaceStorageKey("dock");
@@ -495,6 +495,10 @@ APP_SCRIPT = r"""
   const dockCount = document.getElementById("dock-count");
   try { dock.classList.toggle("collapsed", localStorage.getItem(dockPrefKey) === "collapsed"); } catch {}
 
+  const reviewControls = document.querySelectorAll("select[data-field], textarea[data-field]");
+  let stateReady = !serverMode;
+  let refreshContextVisibility;
+
   let visibleCols = new Set(columns.filter(c => c.default_visible !== false).map(c => c.id));
   try {
     const savedCols = JSON.parse(localStorage.getItem(colPrefKey) || "null");
@@ -505,8 +509,8 @@ APP_SCRIPT = r"""
   } catch {}
 
   let stateVersion = 0;
-  let queuedVersion = -1;
-  let saveQueue = Promise.resolve(false);
+  let queuedVersion = 0;
+  let saveQueue = Promise.resolve(true);
   let saveTimer = null;
 
   function report(text, kind = "info") {
@@ -531,6 +535,7 @@ APP_SCRIPT = r"""
       btn.setAttribute("aria-pressed", String(on));
     });
     dockCount.textContent = `${activeCols.length}/${columns.length}`;
+    refreshContextVisibility?.();
     try {
       localStorage.setItem(colPrefKey, JSON.stringify(Array.from(visibleCols)));
     } catch {}
@@ -630,6 +635,7 @@ APP_SCRIPT = r"""
   }
 
   function editState() {
+    if (!stateReady) return;
     stateVersion++;
     try {
       localStorage.setItem(storageKey, JSON.stringify(readUiState()));
@@ -649,6 +655,7 @@ APP_SCRIPT = r"""
   }
 
   function queueSave() {
+    if (!stateReady) return Promise.resolve(false);
     clearTimeout(saveTimer);
     const version = stateVersion;
     if (version === queuedVersion) return saveQueue;
@@ -695,6 +702,7 @@ APP_SCRIPT = r"""
 
   for (const card of hunks) {
     const onChange = () => {
+      if (!stateReady) return;
       refreshCardBadges(card);
       editState();
     };
@@ -742,6 +750,8 @@ APP_SCRIPT = r"""
     const prefKey = workspaceStorageKey("context-mode");
     let mode = "simple";
     try { if (localStorage.getItem(prefKey) === "linked") mode = "linked"; } catch {}
+    let sourceVisible;
+    const displays = [];
     const refreshers = [];
     const updateModeButtons = () => {
       for (const button of modeButtons) {
@@ -752,11 +762,11 @@ APP_SCRIPT = r"""
     };
     updateModeButtons();
 
-    function jumpBadge(revision) {
+    function jumpBadge(hunkId) {
       const link = document.createElement("a");
-      const id = `hunk-${revision.hunk_id}`;
+      const id = `hunk-${hunkId}`;
       link.className = "badge";
-      link.textContent = `关联修订: ${revision.hunk_id} ↗`;
+      link.textContent = `关联修订: ${hunkId} ↗`;
       link.href = `#${encodeURIComponent(id)}`;
       link.addEventListener("click", event => {
         if (event.ctrlKey || event.shiftKey || event.metaKey || event.altKey) return;
@@ -775,10 +785,15 @@ APP_SCRIPT = r"""
       return link;
     }
 
-    function renderEntry(entry) {
+    function renderEntry(entry, previews, seen) {
       const row = document.createElement("div");
       row.className = "lane-grid context-row";
       const revisions = mode === "linked" ? entry.revisions : [];
+      const firstRevisions = revisions.filter(hunkId => {
+        if (seen.has(hunkId)) return false;
+        seen.add(hunkId);
+        return true;
+      });
       for (const col of columns) {
         const cell = document.createElement("div");
         cell.className = "context-slot";
@@ -796,19 +811,23 @@ APP_SCRIPT = r"""
           const original = document.createElement("div");
           original.innerHTML = entry.html;
           cell.append(heading, original);
-        } else if (col.role === "proposal" && revisions.length) {
+        } else if (col.role === "proposal" && firstRevisions.length) {
           cell.classList.add("context-entry", "context-proposal-linked");
-          for (const revision of revisions) {
+          for (const hunkId of firstRevisions) {
+            const revision = previews.get(hunkId);
             const preview = document.createElement("div");
             preview.className = "context-preview";
             const heading = document.createElement("header");
-            heading.append(jumpBadge(revision));
+            const scope = document.createElement("span");
+            scope.className = "review-meta";
+            scope.textContent = `整项方案预览 · ${revision.anchors.join("、")}`;
+            heading.append(jumpBadge(hunkId), scope);
             const body = document.createElement("div");
             if (Object.hasOwn(revision.proposals, col.id)) {
               body.innerHTML = revision.proposals[col.id];
             } else {
               body.className = "review-meta";
-              body.textContent = "（该方案未修改此段）";
+              body.textContent = "（该方案未修改此审阅项）";
             }
             preview.append(heading, body);
             cell.append(preview);
@@ -831,51 +850,69 @@ APP_SCRIPT = r"""
       const available = () => before ? cursor - 1 : bodySize - cursor;
       let cursor = initial;
       let hasMore = available() > 0;
-      let entries = [];
+      const entries = [];
+      const previews = new Map();
+      let loading = false;
+      let loadFailed = false;
+      const requestCount = () => Math.min(cfg.context_count, available());
       const display = () => {
-        expand.disabled = !hasMore;
+        expand.disabled = loading || !sourceVisible || !hasMore;
         expand.textContent = hasMore
-          ? `${before ? "▲ 向上" : "▼ 向下"}展开 ${Math.min(3, available())} 段`
+          ? `${before ? "▲ 向上" : "▼ 向下"}展开 ${requestCount()} 段`
           : before ? "已到文首" : "已到文末";
-        expand.setAttribute("aria-expanded", String(Boolean(entries.length)));
-        collapse.hidden = !entries.length;
-        status.textContent = entries.length ? `已展开${before ? "上方" : "下方"} ${entries.length} 段` : "";
+        expand.setAttribute("aria-expanded", String(sourceVisible && Boolean(entries.length)));
+        output.hidden = !sourceVisible;
+        collapse.hidden = !sourceVisible || !entries.length;
+        collapse.disabled = loading;
+        const countLabel = entries.length ? `已展开${before ? "上方" : "下方"} ${entries.length} 段` : "";
+        if (!sourceVisible) {
+          status.textContent = hasMore || entries.length ? "请先在栏位控制中显示原文栏，再查看上下文。" : "";
+        } else if (loading) {
+          status.textContent = "正在加载原文…";
+        } else {
+          status.textContent = loadFailed ? `${countLabel} 原文上下文加载失败，请重试。`.trim() : countLabel;
+        }
       };
-      refreshers.push(() => output.replaceChildren(...entries.map(renderEntry)));
+      displays.push(display);
+      const render = () => {
+        const seen = new Set();
+        output.replaceChildren(...entries.map(entry => renderEntry(entry, previews, seen)));
+      };
+      refreshers.push(render);
 
       expand.addEventListener("click", async () => {
-        expand.disabled = true;
-        collapse.disabled = true;
-        status.textContent = "正在加载原文…";
+        loading = true;
+        loadFailed = false;
+        display();
         try {
-          const query = new URLSearchParams({direction, anchor_index: String(cursor), count: "3"});
+          const query = new URLSearchParams({direction, anchor_index: String(cursor), count: String(requestCount())});
           const response = await fetch(`${apiUrl("context")}?${query}`);
           if (!response.ok) throw new Error(`HTTP ${response.status}`);
           const page = await response.json();
           const elements = page.elements;
           if (elements.length) {
-            const rendered = elements.map(renderEntry);
+            for (const [id, preview] of Object.entries(page.previews)) previews.set(id, preview);
             if (before) {
               cursor = elements[0].body_index;
               entries.unshift(...elements);
-              output.prepend(...rendered);
             } else {
-              cursor = elements[elements.length - 1].body_index;
+              cursor = elements.at(-1).body_index;
               entries.push(...elements);
-              output.append(...rendered);
             }
+            render();
           }
           hasMore = page.has_more;
-          display();
         } catch {
-          display();
-          status.textContent += " 原文上下文加载失败，请重试。";
+          loadFailed = true;
         } finally {
-          collapse.disabled = false;
+          loading = false;
+          display();
         }
       });
       collapse.addEventListener("click", () => {
-        entries = [];
+        entries.length = 0;
+        previews.clear();
+        loadFailed = false;
         cursor = initial;
         hasMore = available() > 0;
         output.replaceChildren();
@@ -892,10 +929,15 @@ APP_SCRIPT = r"""
         refreshers.forEach(refresh => refresh());
       });
     }
+    return () => {
+      sourceVisible = columns.some(col => col.role === "source" && visibleCols.has(col.id));
+      displays.forEach(display => display());
+    };
   }
 
   // Export / Import JSON
   exportBtn.addEventListener("click", () => {
+    if (!stateReady) return;
     const payload = readUiState();
     const blob = new Blob([JSON.stringify(payload, null, 2) + "\n"], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -914,7 +956,7 @@ APP_SCRIPT = r"""
   importPicker.addEventListener("change", async () => {
     const file = importPicker.files[0];
     importPicker.value = "";
-    if (!file) return;
+    if (!stateReady || !file) return;
     try {
       const data = JSON.parse((await file.text()).replace(/^\uFEFF/, ""));
       if (!data || typeof data !== "object") throw new Error("无效 JSON");
@@ -948,15 +990,6 @@ APP_SCRIPT = r"""
       return;
     }
 
-    const initialVersion = stateVersion;
-    try {
-      const res = await fetch(apiUrl("state"));
-      if (res.ok) {
-        const diskState = await res.json();
-        if (stateVersion === initialVersion && diskState && diskState.items) applyStateToUi(diskState);
-      }
-    } catch {}
-
     try {
       const es = new EventSource(apiUrl("events"));
       es.addEventListener("reload", () => {
@@ -965,6 +998,35 @@ APP_SCRIPT = r"""
     } catch {}
 
     initLivePush();
+    const retry = document.getElementById("retry-state");
+    async function loadDiskState() {
+      retry.hidden = true;
+      stateStatus.dataset.error = "false";
+      stateStatus.textContent = "正在读取已保存的审阅状态…";
+      try {
+        const res = await fetch(apiUrl("state"));
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const diskState = await res.json();
+        if (diskState?.schema !== "coedit-state/v1" || !diskState.items || typeof diskState.items !== "object"
+            || Array.isArray(diskState.items)) {
+          throw new Error("无效的审阅状态");
+        }
+        applyStateToUi(diskState);
+        applyFilters();
+      } catch (err) {
+        stateStatus.dataset.error = "true";
+        stateStatus.textContent = `无法读取已保存的审阅状态：${err.message}。审阅编辑和推送已暂停。`;
+        retry.hidden = false;
+        return;
+      }
+      stateReady = true;
+      for (const control of reviewControls) control.disabled = false;
+      exportBtn.disabled = importBtn.disabled = false;
+      document.getElementById("push-send").disabled = false;
+      stateStatus.textContent = "已连接本地服务，修改自动保存。";
+    }
+    retry.addEventListener("click", loadDiskState);
+    await loadDiskState();
   }
 
   function initLivePush() {
@@ -1035,6 +1097,7 @@ APP_SCRIPT = r"""
 
     refreshSessBtn?.addEventListener("click", loadSessions);
     pushBtn.addEventListener("click", async () => {
+      if (!stateReady) return;
       const { session_id: sessionId, harness } = target;
       if (!sessionId) {
         report("请先在下拉框选择会话，或在对话框运行 /live-push-id 后粘贴 Session ID。", "error");
@@ -1060,12 +1123,11 @@ APP_SCRIPT = r"""
       }
     });
 
-    pushBtn.disabled = false;
     loadSessions();
   }
 
+  if (serverMode) refreshContextVisibility = initContext();
   applyColumnVisibility();
-  if (serverMode) initContext();
   initBackend();
 })();
 """
@@ -1203,27 +1265,21 @@ def render_launcher(entries: list[tuple[str, str, str]]) -> str:
 
 
 def _context_controls(card_id: str, direction: str, anchor_index: int, body_size: int) -> str:
-    before = direction == "before"
-    available = anchor_index - 1 if before else body_size - anchor_index
-    action = (
-        f'{"▲ 向上" if before else "▼ 向下"}展开 {min(3, available)} 段'
-        if available else ("已到文首" if before else "已到文末")
-    )
     window_id = f"{card_id}-context-{direction}"
-    disabled = "" if available else " disabled"
     return (
         '<div class="context-bar">'
         f'<button type="button" data-context-direction="{direction}" data-anchor-index="{anchor_index}"'
-        f' data-body-size="{body_size}" aria-controls="{window_id}" aria-expanded="false"{disabled}>{action}</button>'
+        f' data-body-size="{body_size}" aria-controls="{window_id}" aria-expanded="false" disabled>原文上下文</button>'
         '<span class="context-status" role="status"></span>'
         f'<button type="button" class="context-collapse" aria-controls="{window_id}" hidden>收起</button>'
-        f'</div><div id="{window_id}"></div>'
+        f'</div><div id="{window_id}" hidden></div>'
     )
 
 
 def render_page(
     *,
     workspace_id: str,
+    workspace_storage_id: str,
     title: str,
     intro: str,
     source_name: str,
@@ -1234,12 +1290,14 @@ def render_page(
     references: list[str],
     history: list[dict],
     server_mode: bool,
+    context_count: int,
     default_session_id: str = "",
     url_prefix: str = "",
 ) -> str:
     proposal_cols = [c for c in columns if c["role"] == "proposal"]
     proposal_variants = {col["id"]: index % 4 for index, col in enumerate(proposal_cols)}
     multi_scheme = len(proposal_cols) > 1
+    pending_state = " disabled" if server_mode else ""
 
     # Group nav + filter pills
     nav_links = [
@@ -1309,7 +1367,7 @@ def render_page(
                         opts.append('<option value="__custom__">按批注另写</option>')
                         choice_control = (
                             '<label>选定方案'
-                            f'<select data-field="choice">{"".join(opts)}</select></label>'
+                            f'<select data-field="choice"{pending_state}>{"".join(opts)}</select></label>'
                         )
                     panels_html.append(
                         f'<div class="panel" data-col-id="{cid}" data-col-role="comment">'
@@ -1317,7 +1375,7 @@ def render_page(
                         '<div class="panel-content">'
                         '<div class="decision-controls">'
                         '<label>审阅状态'
-                        '<select data-field="status">'
+                        f'<select data-field="status"{pending_state}>'
                         '<option value="pending">待审阅</option>'
                         '<option value="approved">已同意</option>'
                         '<option value="revise">需修改</option>'
@@ -1325,7 +1383,8 @@ def render_page(
                         '</select></label>'
                         f'{choice_control}'
                         '</div>'
-                        f'<textarea id="{card_id}-comment" data-field="comment" placeholder="填写修改意见、补充依据或口径决定…"></textarea>'
+                        f'<textarea id="{card_id}-comment" data-field="comment"{pending_state}'
+                        ' placeholder="填写修改意见、补充依据或口径决定…"></textarea>'
                         '</div></div>'
                     )
 
@@ -1414,10 +1473,12 @@ def render_page(
     config_json = json.dumps(
         {
             "workspace_id": workspace_id,
+            "workspace_storage_id": workspace_storage_id,
             "source_sha256": source_sha,
             "review_revision": review_revision,
             "columns": columns,
             "server_mode": server_mode,
+            "context_count": context_count,
             "url_prefix": url_prefix,
         },
         ensure_ascii=False,
@@ -1427,6 +1488,12 @@ def render_page(
         f"源文档：{escape(source_name)} ｜ SHA-256：<code>{escape(source_sha[:16])}…</code>"
         if source_name
         else "模式：纯文本 / 多方案对比（未绑定 .docx 原件）"
+    )
+    state_message = (
+        "正在读取已保存的审阅状态…" if server_mode else "离线模式：批注暂存浏览器，可导出 JSON。"
+    )
+    retry_state = (
+        '<button type="button" id="retry-state" hidden>重试读取审阅状态</button>' if server_mode else ""
     )
 
     return f"""<!doctype html>
@@ -1439,7 +1506,7 @@ def render_page(
 </head>
 <body>
 <div class="reload-banner" id="reload-banner" role="status">
-  <span>Agent 已更新磁盘上的建议稿或配置，点击刷新加载最新版本（你的批注已保存在 state.json）。</span>
+  <span>Agent 已更新磁盘上的建议稿或配置。刷新前请确认批注已保存。</span>
   <button type="button" onclick="location.reload()">刷新页面</button>
 </div>
 <main>
@@ -1460,10 +1527,11 @@ def render_page(
   </div>
   {context_mode}
   <div class="toolbar-row">
-    <button type="button" class="primary" id="export-json">导出批注 JSON</button>
-    <button type="button" id="import-json">导入批注 JSON</button>
+    <button type="button" class="primary" id="export-json"{pending_state}>导出批注 JSON</button>
+    <button type="button" id="import-json"{pending_state}>导入批注 JSON</button>
     <input type="file" id="import-json-file" accept=".json,application/json" hidden>
-    <span class="status-line" id="state-status">{"已连接本地服务，修改自动保存。" if server_mode else "离线模式：批注暂存浏览器，可导出 JSON。"}</span>
+    <span class="status-line" id="state-status" role="status">{state_message}</span>
+    {retry_state}
     <span class="status-line" id="action-message"></span>
   </div>
   {live_push_bar}

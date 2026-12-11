@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from base64 import b64encode
 from collections.abc import Callable
 from pathlib import Path
@@ -13,9 +14,12 @@ from typing import Any
 from urllib.parse import quote
 
 from .assets import normalize_asset_mounts, resolve_asset_reference, static_asset_url
-from .docx_source import WordSource
+from .docx_source import AnchorSelection, WordSource
 from .ui_template import ProposalFigure, _paragraphs_html, render_page, render_proposal_body, sanitize_source_html
 
+DEFAULT_CONTEXT_COUNT = 3
+
+_UNSAFE_SLUG_CHARS = re.compile(r"[^a-zA-Z0-9_-]+")
 _FIGURE_MIMES = {
     ".gif": "image/gif",
     ".jpeg": "image/jpeg",
@@ -24,6 +28,26 @@ _FIGURE_MIMES = {
     ".svg": "image/svg+xml",
     ".webp": "image/webp",
 }
+
+
+def default_workspace_slug(directory: Path) -> str:
+    name = directory.name
+    if name and not _UNSAFE_SLUG_CHARS.search(name):
+        return name
+    slug = _UNSAFE_SLUG_CHARS.sub("-", name).strip("-")
+    return slug or f"workspace-{hashlib.sha256(os.fsencode(name)).hexdigest()[:12]}"
+
+
+def checked_workspace_slug(name: object) -> str:
+    if not isinstance(name, str) or not name or _UNSAFE_SLUG_CHARS.search(name):
+        raise ValueError(f"invalid workspace name {name!r}: use letters, numbers, '-' or '_'")
+    return name
+
+
+def manifest_workspace_slug(directory: Path, manifest: dict) -> str:
+    if "workspace_id" in manifest:
+        return checked_workspace_slug(manifest["workspace_id"])
+    return default_workspace_slug(directory)
 
 
 def read_json(path: Path) -> Any:
@@ -107,7 +131,7 @@ def read_manifest(workspace_dir: Path) -> dict[str, Any]:
         return manifest
     # Legacy kangping wind-edit-review compatibility.
     return {
-        "workspace_id": workspace_dir.name,
+        "workspace_id": default_workspace_slug(workspace_dir),
         "title": manifest.get("title") or workspace_dir.name,
         "intro": manifest.get("intro", ""),
         "baseline_docx": manifest.get("baseline_docx", ""),
@@ -199,11 +223,65 @@ def _baseline_path(workspace_dir: Path, manifest: dict) -> Path | None:
     return docx_path
 
 
-def _read_group(workspace_dir: Path, group: dict) -> tuple[list[dict], bytes]:
+def group_file_path(workspace_dir: Path, group: dict) -> Path | None:
     if "hunks" in group:
+        return None
+    workspace_dir = workspace_dir.resolve()
+    relative = Path(group["file"])
+    if relative.anchor:
+        raise ValueError(f"group file must stay inside the workspace: {relative}")
+    try:
+        path = (workspace_dir / relative).resolve()
+    except RuntimeError as exc:
+        raise ValueError(f"cannot resolve group file: {relative}") from exc
+    if not path.is_relative_to(workspace_dir):
+        raise ValueError(f"group file must stay inside the workspace: {relative}")
+    return path
+
+
+def _read_group(workspace_dir: Path, group: dict) -> tuple[list[dict], bytes]:
+    path = group_file_path(workspace_dir, group)
+    if path is None:
         return group["hunks"], b""
-    raw = (workspace_dir / group["file"]).read_bytes()
+    raw = path.read_bytes()
     return json.loads(raw.decode("utf-8-sig")), raw
+
+
+def _resolve_hunk_anchors(source: WordSource | None, row: dict, where: str) -> list[AnchorSelection]:
+    anchors = row.get("anchors", [])
+    if not isinstance(anchors, list):
+        raise ValueError(f"{where}.anchors must be an array")
+    if source is None:
+        if anchors:
+            raise ValueError(f"{where} declares 'anchors' but baseline_docx is not configured")
+        return []
+    return [source.resolve_anchor(anchor, f"{where}.anchors[{i}]") for i, anchor in enumerate(anchors)]
+
+
+def _update_proposal_keys(keys: dict[str, None], row: dict) -> None:
+    proposals = row.get("proposals")
+    if isinstance(proposals, dict):
+        for key in proposals:
+            keys[key] = None
+
+
+def load_wake_metadata(workspace_dir: Path, workspace_id: str) -> dict:
+    """Read the labels for a wake digest without rendering sources or figures."""
+    manifest = read_manifest(workspace_dir)
+    hunk_titles: dict[str, str] = {}
+    proposal_keys: dict[str, None] = {}
+    for group in workspace_groups(workspace_dir, manifest):
+        rows, _ = _read_group(workspace_dir, group)
+        for row in rows:
+            hunk_id = str(row["id"])
+            hunk_titles[hunk_id] = str(row.get("title") or hunk_id)
+            _update_proposal_keys(proposal_keys, row)
+    return {
+        "workspace_id": workspace_id,
+        "title": str(manifest.get("title") or workspace_id),
+        "columns": _normalize_columns(manifest.get("columns"), list(proposal_keys), False),
+        "hunk_titles": hunk_titles,
+    }
 
 
 def load_workspace(
@@ -221,7 +299,7 @@ def load_workspace(
 ) -> tuple[str, dict]:
     """Load coedit.json (or legacy review.json) and render full HTML + metadata."""
     manifest = read_manifest(workspace_dir)
-    workspace_id = workspace_name or str(manifest.get("workspace_id") or workspace_dir.name)
+    workspace_id = workspace_name or manifest_workspace_slug(workspace_dir, manifest)
     title = str(manifest.get("title") or workspace_id)
     intro = str(manifest.get("intro") or "")
     asset_mounts = normalize_asset_mounts(workspace_dir, manifest.get("asset_mounts"))
@@ -247,7 +325,7 @@ def load_workspace(
             inline_assets=inline_assets,
         )
 
-    all_proposal_keys: list[str] = []
+    all_proposal_keys: dict[str, None] = {}
     has_any_notes = False
     loaded_groups: list[dict] = []
     hunk_anchor_metadata: dict[str, dict] = {}
@@ -272,15 +350,11 @@ def load_workspace(
             # Build source HTML from DOCX anchors and/or inline source text
             source_parts: list[str] = []
             context_bounds = None
-            if row.get("anchors"):
-                if word_source is None:
-                    raise ValueError(f"{where} declares 'anchors' but baseline_docx is not configured")
-                positions = []
-                for j, anchor in enumerate(row["anchors"]):
-                    source_parts.append(word_source.render_anchor(anchor, f"{where}.anchors[{j}]"))
-                    positions.extend(word_source.anchor_positions(anchor))
-                if positions:
-                    context_bounds = (min(positions), max(positions), word_source.body_size)
+            selections = _resolve_hunk_anchors(word_source, row, where)
+            if word_source is not None and selections:
+                positions = [position for selection in selections for position in selection.positions]
+                context_bounds = (min(positions), max(positions), word_source.body_size)
+                source_parts.extend(word_source.render_anchor(selection) for selection in selections)
             if row.get("source"):
                 src_val = row["source"]
                 if isinstance(src_val, list):
@@ -292,8 +366,7 @@ def load_workspace(
             source_html = "".join(source_parts) or '<p class="review-meta">（无原文内容）</p>'
 
             proposals = proposals_for(row, where)
-            if isinstance(row.get("proposals"), dict):
-                all_proposal_keys.extend(k for k in proposals if k not in all_proposal_keys)
+            _update_proposal_keys(all_proposal_keys, row)
 
             anchor_metadata = {key: row[key] for key in ("para_id", "anchor_meta") if key in row}
             if anchor_metadata:
@@ -310,7 +383,7 @@ def load_workspace(
             })
         loaded_groups.append({"id": gid, "title": gtitle, "hunks": hunks_out})
 
-    columns = _normalize_columns(manifest.get("columns"), all_proposal_keys, has_any_notes)
+    columns = _normalize_columns(manifest.get("columns"), list(all_proposal_keys), has_any_notes)
     history: list[dict] = []
     if manifest.get("history_file"):
         hp = workspace_dir / manifest["history_file"]
@@ -324,6 +397,7 @@ def load_workspace(
 
     html = render_page(
         workspace_id=workspace_id,
+        workspace_storage_id=hashlib.sha256(os.fsencode(os.path.normcase(workspace_dir.resolve()))).hexdigest(),
         title=title,
         intro=intro,
         source_name=source_name,
@@ -334,6 +408,7 @@ def load_workspace(
         references=refs,
         history=history,
         server_mode=server_mode,
+        context_count=DEFAULT_CONTEXT_COUNT,
         default_session_id=str(manifest.get("session_id") or default_session_id),
         url_prefix=url_prefix,
     )
@@ -358,12 +433,13 @@ def load_context(
     manifest = read_manifest(workspace_dir)
     docx_path = _baseline_path(workspace_dir, manifest)
     if docx_path is None:
-        return {"elements": [], "has_more": False}
+        return {"elements": [], "has_more": False, "previews": {}}
     assets_url_prefix = f"{url_prefix}/assets"
     source = WordSource(docx_path, assets_dir=assets_dir, assets_url_prefix=assets_url_prefix)
     elements, has_more = source.context_window(direction, anchor_index, count)
+    previews: dict[str, dict] = {}
     if elements:
-        revisions: dict[int, list[dict]] = {element["body_index"]: [] for element in elements}
+        revisions: dict[int, list[str]] = {element["body_index"]: [] for element in elements}
         proposals_for = _proposal_reader(
             local_assets_dir=assets_dir,
             asset_mounts=normalize_asset_mounts(workspace_dir, manifest.get("asset_mounts")),
@@ -373,18 +449,20 @@ def load_context(
         for group in workspace_groups(workspace_dir, manifest):
             rows, _ = _read_group(workspace_dir, group)
             for index, row in enumerate(rows):
+                where = f"{group['id']}[{index}]"
+                selections = _resolve_hunk_anchors(source, row, where)
                 matched = {
-                    position for anchor in row.get("anchors") or []
-                    for position in source.anchor_positions(anchor) if position in revisions
+                    position for selection in selections for position in selection.positions if position in revisions
                 }
                 if matched:
-                    proposals = proposals_for(row, f"{group['id']}[{index}]")
-                    revision = {
-                        "hunk_id": str(row["id"]),
+                    hunk_id = str(row["id"])
+                    proposals = proposals_for(row, where)
+                    previews[hunk_id] = {
+                        "anchors": [selection.label for selection in selections],
                         "proposals": {key: render_proposal_body(blocks) for key, blocks in proposals.items() if blocks},
                     }
                     for position in matched:
-                        revisions[position].append(revision)
+                        revisions[position].append(hunk_id)
         for element in elements:
             element["revisions"] = revisions[element["body_index"]]
-    return {"elements": elements, "has_more": has_more}
+    return {"elements": elements, "has_more": has_more, "previews": previews}

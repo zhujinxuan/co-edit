@@ -15,8 +15,7 @@ from typing import Any
 from unittest.mock import patch
 
 from co_edit.server import WorkspaceServer, create_server
-from tests.test_core_cli import PNG, write_docx
-from tests.test_rich_proposals import ReviewMarkup
+from tests.test_core_cli import PNG, ReviewMarkup, write_docx
 
 
 def write_json(path: Path, value: object) -> None:
@@ -105,11 +104,20 @@ class WorkspaceServerTests(unittest.TestCase):
         config = get_config(initial.decode())
         self.assertEqual((config["workspace_id"], config["url_prefix"], config["server_mode"]),
                          ("review", "/w/review", True))
+        markup = ReviewMarkup(initial.decode())
+        review_selects = [attrs for attrs in markup.attributes("select") if attrs.get("data-field") == "status"]
+        self.assertEqual(len(review_selects), 1)
+        self.assertIn("disabled", review_selects[0])
+        buttons = {attrs.get("id"): attrs for attrs in markup.attributes("button")}
+        for control in ("export-json", "import-json", "push-send"):
+            self.assertIn("disabled", buttons[control])
+        self.assertIn("hidden", buttons["retry-state"])
         write_json(self.first / "sections/revisions.json", [{"id": "intro", "proposal": "Fresh revision"}])
         status, _, current = self.request("GET", "/w/review/index.html")
         self.assertEqual(status, 200)
         self.assertIn(b"Fresh revision", current)
         self.assertNotEqual(config["review_revision"], get_config(current.decode())["review_revision"])
+        self.assertEqual(config["workspace_storage_id"], get_config(current.decode())["workspace_storage_id"])
 
     def test_launcher_and_named_workspaces_render_independently(self) -> None:
         write_docx(self.second / "baseline.docx")
@@ -130,9 +138,40 @@ class WorkspaceServerTests(unittest.TestCase):
             self.assertEqual(get_config(body.decode())["url_prefix"], f"/w/{name}")
         self.assertEqual(self.request("GET", "/w/unknown/")[0], 404)
 
+    def test_serves_generated_slugs_when_native_or_legacy_manifest_has_no_name(self) -> None:
+        native = self.root / "draft space"
+        legacy = self.root / "older draft"
+        write_json(native / "coedit.json", {"title": "Native draft"})
+        write_json(legacy / "review.json", {"title": "Legacy draft"})
+        self.start(native, legacy)
+        for slug in ("draft-space", "older-draft"):
+            with self.subTest(slug=slug):
+                code, _, html = self.request("GET", f"/w/{slug}/")
+                self.assertEqual(code, 200)
+                self.assertEqual(get_config(html.decode())["workspace_id"], slug)
+
+    def test_group_inputs_cannot_follow_another_workspace(self) -> None:
+        write_json(self.first / "coedit.json", {
+            "groups": [
+                {"id": "foreign", "file": "../second/sections/revisions.json"},
+                {"id": "local", "file": "sections/revisions.json"},
+            ],
+        })
+        self.start(f"north={self.first}", f"south={self.second}")
+        self.assertEqual(self.request("GET", "/w/north/")[0], 500)
+        north, south = self.events("north"), self.events("south")
+        write_json(self.second / "sections/revisions.json", [{"id": "intro", "source": "Foreign edit"}])
+        self.expect_reload(south)
+        self.assertEqual(self.event_frame(north), b": keep-alive\n")
+        write_json(self.first / "sections/revisions.json", [{"id": "intro", "source": "Local edit"}])
+        self.expect_reload(north)
+
     def test_cli_rejects_invalid_and_duplicate_workspace_names(self) -> None:
+        invalid_manifest = self.root / "invalid"
+        write_json(invalid_manifest / "coedit.json", {"workspace_id": "not a slug"})
         for args, reason in (
             ([f"not a slug={self.first}"], "invalid workspace name"),
+            ([str(invalid_manifest)], "invalid workspace name"),
             ([str(self.first), str(self.second)], "duplicate workspace name"),
             ([str(self.first), f"also-first={self.first}"], "duplicate workspace directory"),
         ):
@@ -399,6 +438,23 @@ class WorkspaceServerTests(unittest.TestCase):
         self.assertNotIn(token.encode(), body)
         self.assertNotIn(b"private Hub detail", body)
 
+    def test_saved_feedback_can_wake_an_agent_without_renderable_proposal_figures(self) -> None:
+        (self.root / "token").write_text("test-token", encoding="utf-8")
+        requests = self.start_hub({"/send": (200, {"ok": True})})
+        write_json(self.first / "sections/revisions.json", [{
+            "id": "intro", "title": "Draft opening", "proposal": [{"type": "figure", "src": "assets/missing.png"}],
+        }])
+        self.start(self.first)
+        self.assertEqual(self.request("GET", "/w/review/")[0], 500)
+        state = {"schema": "coedit-state/v1", "items": {"intro": {"comment": "Ready for another draft"}}}
+        self.assertEqual(self.request("POST", "/w/review/api/state", state)[0], 200)
+        status, _, body = self.request("POST", "/w/review/api/live-push/send", {"session_id": "target"})
+        self.assertEqual((status, json.loads(body)["ok"]), (200, True))
+        _, _, wake = requests.get_nowait()
+        assert wake is not None
+        self.assertIn("Draft opening", wake["message"])
+        self.assertIn("Ready for another draft", wake["message"])
+
     def test_concurrent_state_requests_read_whole_snapshots_and_do_not_cross_workspaces(self) -> None:
         self.start(f"north={self.first}", f"south={self.second}")
         empty = {"schema": "coedit-state/v1", "items": {}}
@@ -423,6 +479,24 @@ class WorkspaceServerTests(unittest.TestCase):
         self.assertEqual(json.loads(self.request("GET", south_path)[2]), states[0])
         self.assertEqual(self.request("POST", north_path, {"schema": "unversioned", "items": {}})[0], 400)
         self.assertEqual(json.loads(self.request("GET", north_path)[2]), last)
+
+    def test_state_get_rejects_malformed_saved_snapshots_and_recovers_after_repair(self) -> None:
+        self.start(self.first)
+        state_file = self.first / "state.json"
+        state_url = "/w/review/api/state"
+        for invalid in (
+            '{"schema":', '{"schema":"coedit-state/v1","items":[]}',
+            '{"schema":"coedit-state/v1","items":{"intro":{"comment":123}}}',
+        ):
+            with self.subTest(invalid=invalid):
+                state_file.write_text(invalid, encoding="utf-8")
+                response, _, _ = self.request("GET", state_url)
+                self.assertEqual(response, 500)
+                self.assertEqual(state_file.read_text(encoding="utf-8"), invalid)
+        valid = {"schema": "coedit-state/v1", "items": {"intro": {"comment": "Saved review"}}}
+        write_json(state_file, valid)
+        response, _, body = self.request("GET", state_url)
+        self.assertEqual((response, json.loads(body)), (200, valid))
 
     def test_sse_ignores_state_temp_and_unrelated_files_and_stops_on_shutdown(self) -> None:
         server, thread = self.start(f"north={self.first}", f"south={self.second}")

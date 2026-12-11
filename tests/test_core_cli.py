@@ -77,6 +77,47 @@ class ImageSources(HTMLParser):
                 self.urls.append(src)
 
 
+class ReviewMarkup(HTMLParser):
+    def __init__(self, html: str) -> None:
+        super().__init__()
+        self.tags: list[tuple[str, dict[str, str | None]]] = []
+        self.options: dict[str, list[tuple[str, str]]] = {}
+        self._field: str | None = None
+        self._option: str | None = None
+        self._label = ""
+        self.feed(html)
+        self.close()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(attrs)
+        self.tags.append((tag, attributes))
+        if tag == "select":
+            self._field = attributes.get("data-field")
+        elif tag == "option" and self._field is not None:
+            self._option = attributes.get("value", "") or ""
+            self._label = ""
+
+    def handle_data(self, data: str) -> None:
+        if self._option is not None:
+            self._label += data
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "option" and self._field is not None and self._option is not None:
+            self.options.setdefault(self._field, []).append((self._option, self._label.strip()))
+            self._option = None
+        elif tag == "select":
+            self._field = None
+
+    def attributes(self, tag: str) -> list[dict[str, str | None]]:
+        return [attrs for name, attrs in self.tags if name == tag]
+
+    def dock_columns(self) -> list[str | None]:
+        return [
+            attrs.get("data-col-id") for attrs in self.attributes("button")
+            if "col-toggle" in (attrs.get("class") or "").split()
+        ]
+
+
 class CoreCliTests(unittest.TestCase):
     def setUp(self) -> None:
         temp = tempfile.TemporaryDirectory()
@@ -108,23 +149,28 @@ class CoreCliTests(unittest.TestCase):
             self.cli("render", self.workspace, *args)
         return output.read_text(encoding="utf-8")
 
-    def assert_standalone_review(self, html: str) -> None:
+    def assert_standalone_review(self, html: str) -> ReviewMarkup:
         self.assertTrue(html.startswith("<!doctype html>"))
         self.assertTrue(html.rstrip().endswith("</html>"))
-        self.assertIn('id="coedit-config" type="application/json"', html)
-        for label in (
-            "待审阅", "已同意", "需修改", "搁置", "栏位控制", "默认视图", "仅对比方案+批注", "全部展开",
-            "全部分组", "全部状态", "仅未同意", "已有批注/操作", "导出批注 JSON", "导入批注 JSON",
-        ):
-            with self.subTest(label=label):
-                self.assertIn(label, html)
-        for control in (
-            'data-field="status"', 'data-field="comment"', 'data-group-filter="main"',
-            'data-state-filter="OPEN"', 'data-state-filter="COMMENTED"',
-            'id="column-dock"', 'id="dock-toggle"',
-        ):
-            with self.subTest(control=control):
-                self.assertIn(control, html)
+        markup = ReviewMarkup(html)
+        self.assertIn("coedit-config", {attrs.get("id") for attrs in markup.attributes("script")})
+        button_ids = {attrs.get("id") for attrs in markup.attributes("button")}
+        self.assertLessEqual({
+            "preset-default", "preset-compare", "preset-all", "export-json", "import-json",
+        }, button_ids)
+        self.assertIn("main", {attrs.get("data-group-filter") for attrs in markup.attributes("button")})
+        self.assertLessEqual({"ALL", "OPEN", "COMMENTED"}, {
+            attrs.get("data-state-filter") for attrs in markup.attributes("button")
+        })
+        self.assertIn("column-dock", {attrs.get("id") for attrs in markup.attributes("aside")})
+        self.assertIn("dock-toggle", {attrs.get("id") for attrs in markup.attributes("div")})
+        self.assertIn("comment", {attrs.get("data-field") for attrs in markup.attributes("textarea")})
+        status_fields = [attrs for attrs in markup.attributes("select") if attrs.get("data-field") == "status"]
+        self.assertTrue(status_fields)
+        self.assertEqual(markup.options["status"], [
+            ("pending", "待审阅"), ("approved", "已同意"), ("revise", "需修改"), ("hold", "搁置"),
+        ] * len(status_fields))
+        return markup
 
     def test_init_and_render_single_proposal_without_session(self) -> None:
         self.cli("init", self.workspace)
@@ -134,11 +180,25 @@ class CoreCliTests(unittest.TestCase):
         self.assertEqual([col["role"] for col in manifest["columns"]], ["source", "notes", "proposal", "comment"])
         self.assertFalse(manifest["columns"][1]["default_visible"])
         html = self.render()
-        self.assert_standalone_review(html)
+        markup = self.assert_standalone_review(html)
         self.assertIn("建议改文示例段落。", html)
-        self.assertNotIn('select data-field="choice"', html)
-        for column in ("source", "notes", "proposal", "comment"):
-            self.assertIn(f'class="col-toggle" data-col-id="{column}"', html)
+        self.assertNotIn("choice", markup.options)
+        self.assertEqual(markup.dock_columns(), ["source", "notes", "proposal", "comment"])
+
+    def test_init_generates_stable_url_safe_names_for_non_slug_directories(self) -> None:
+        for basename, expected in (("Draft space.2", "Draft-space-2"), ("审阅稿", None)):
+            with self.subTest(basename=basename):
+                directory = self.root / basename
+                self.cli("init", directory)
+                manifest_path = directory / "coedit.json"
+                first = json.loads(manifest_path.read_text(encoding="utf-8"))
+                self.assertEqual(first["title"], basename)
+                self.assertRegex(first["workspace_id"], r"\A[a-zA-Z0-9_-]+\Z")
+                if expected is not None:
+                    self.assertEqual(first["workspace_id"], expected)
+                self.cli("init", directory)
+                second = json.loads(manifest_path.read_text(encoding="utf-8"))
+                self.assertEqual(second["workspace_id"], first["workspace_id"])
 
     def test_init_and_render_multiple_schemes_with_workspace_session(self) -> None:
         self.cli("init", self.workspace, "--schemes", "方案 A, 方案 B", "--session-id", "session-two")
@@ -149,16 +209,14 @@ class CoreCliTests(unittest.TestCase):
             ("scheme_1", "方案 A"), ("scheme_2", "方案 B"),
         ])
         html = self.render()
-        self.assert_standalone_review(html)
-        self.assertIn('select data-field="choice"', html)
-        self.assertIn('value="scheme_1">方案 A</option>', html)
-        self.assertIn('value="scheme_2">方案 B</option>', html)
+        markup = self.assert_standalone_review(html)
+        self.assertEqual(markup.options["choice"], [
+            ("", "未选定方案"), ("scheme_1", "方案 A"), ("scheme_2", "方案 B"),
+            ("__keep_source__", "保留原文"), ("__custom__", "按批注另写"),
+        ])
         self.assertIn("方案 A 的建议正文示例。", html)
         self.assertIn("方案 B 的建议正文示例。", html)
-        self.assertIn("保留原文", html)
-        self.assertIn("按批注另写", html)
-        for column in ("scheme_1", "scheme_2"):
-            self.assertIn(f'class="col-toggle" data-col-id="{column}"', html)
+        self.assertEqual(markup.dock_columns(), ["source", "notes", "scheme_1", "scheme_2", "comment"])
 
     def test_render_inline_source_with_no_docx(self) -> None:
         self.cli("init", self.workspace, "--title", "Inline & review")

@@ -28,7 +28,7 @@ Read the [schema reference](references/schema.md) before editing the manifest or
 
 ## 3. Start the review
 
-Run one of these commands and share the printed local URL with the reviewer. A single workspace redirects to `/w/<name>/`; multiple workspaces get a launcher. Use distinct URL names and directories, and use the same name and port on later launches if you want to reuse browser preferences. The server binds to `127.0.0.1`; by default it picks a free port.
+Run one of these commands and share the printed local URL with the reviewer. A single workspace redirects to `/w/<name>/`; multiple workspaces get a launcher. Use distinct URL names and directories. To reuse browser preferences on later launches, use the same directory, name, and port. The server binds to `127.0.0.1`; by default it picks a free port.
 
 ```bash
 # One workspace
@@ -38,7 +38,7 @@ uv run --project "$COEDIT_PROJECT" co-edit serve drafts/summary
 uv run --project "$COEDIT_PROJECT" co-edit serve summary=drafts/summary methods=drafts/methods
 ```
 
-Reviewers can filter hunks, change column visibility in `栏位控制`, and record status, comments, and (for multiple schemes) a choice. When serving a DOCX workspace, use the controls above and below an anchored hunk to expand or collapse surrounding paragraphs and tables. `简洁上下文` shows muted baseline context. `修订联动高亮` also links to overlapping hunks and shows their current proposals in the matching lanes. Context previews are read-only; they are not applied edits.
+Reviewers can filter hunks, change column visibility in `栏位控制`, and record status, comments, and (for multiple schemes) a choice. In a served DOCX review, show the original column to expand the surrounding paragraphs and tables above or below an anchored hunk. `简洁上下文` shows muted baseline context. `修订联动高亮` links overlapping hunks and shows each whole proposal once per expanded window in its scheme lane. Previews are read-only.
 
 For an offline handoff, render instead. Keep the HTML with its referenced assets, or use `--inline-assets` to embed images deliberately. Static pages show the anchored source but do not expand surrounding DOCX context, autosave to disk, or wake an agent; export and import review JSON with the page controls.
 
@@ -49,7 +49,7 @@ uv run --project "$COEDIT_PROJECT" co-edit render drafts/methods --inline-assets
 
 ## 4. Consume feedback
 
-The served page autosaves to that workspace's `state.json`. Before pressing `推送审阅意见给 Agent`, verify the displayed target: a remembered choice or pasted ID overrides the manifest default, which overrides the optional `serve --session-id` fallback. The button finishes saving before sending the digest. The Hub token stays server-side.
+The served page loads that workspace's `state.json` before enabling editing or wake; if reading fails, restore access and click `重试读取审阅状态`. Before pressing `推送审阅意见给 Agent`, verify the displayed target: a remembered target for this directory and slug overrides the manifest default, which overrides the optional `serve --session-id` fallback. The button finishes saving edits before sending the digest. The Hub token stays server-side.
 
 On wake, read the `state.json` at the path in the digest, the current manifest, and the relevant hunk files. For offline review, use the exported JSON instead. Match by hunk ID and compare `review_revision` and `source_sha256`; even matching hashes do not prove that a reviewer reconfirmed a carried decision after a proposal change. Apply `choice` and `comment` together: keep original for `__keep_source__`, write from the comment for `__custom__`, or read the exact named proposal. Resolve unclear or stale decisions before writeback. Update the hunk JSON for another review round; the served page prompts for a reload rather than replacing itself. Wait for confirmation of the wording and scope before editing a DOCX copy. `state.json` is the current working draft, not decision history.
 
