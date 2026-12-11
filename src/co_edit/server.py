@@ -347,21 +347,25 @@ class WorkspaceRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "path": str(mount.state_path)})
 
     def _send_review(self, mount: WorkspaceMount, payload: dict) -> None:
-        session_id = str(payload.get("session_id") or "").strip()
-        if not session_id:
+        session_id = payload.get("session_id")
+        if not isinstance(session_id, str) or not session_id.strip():
             self._send_json(400, {"ok": False, "error": "session_id is required"})
+            return
+        harness = payload.get("harness")
+        if harness is not None and harness not in live_push.HUB_HARNESSES:
+            self._send_json(400, {"ok": False, "error": "unsupported live-push harness"})
             return
         try:
             _, meta = mount.render()
             message = live_push.format_push_message(mount.directory, mount.state_path, meta, mount.read_state())
             code, response = live_push.live_push_send(
-                session_id=session_id,
+                session_id=session_id.strip(),
                 message=message,
                 title=f"co-edit: {meta['title']}",
-                harness=payload.get("harness") or None,
+                harness=harness,
             )
-        except (OSError, ValueError, KeyError, TypeError, BadZipFile, ParseError) as exc:
-            self._send_json(500, {"ok": False, "error": str(exc)})
+        except (OSError, ValueError, KeyError, TypeError, BadZipFile, ParseError):
+            self._send_json(500, {"ok": False, "error": "无法读取工作区审阅状态"})
         else:
             self._send_json(code, response)
 

@@ -1,6 +1,7 @@
 import http.client
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -9,6 +10,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from queue import Queue
 from typing import Any
 from unittest.mock import patch
 
@@ -42,8 +44,10 @@ class WorkspaceServerTests(unittest.TestCase):
             })
             write_json(directory / "sections/revisions.json", [{"id": "intro", "proposal": title}])
 
-    def start(self, *workspaces: str | Path) -> tuple[WorkspaceServer, threading.Thread]:
-        server = create_server(workspaces)
+    def start(
+        self, *workspaces: str | Path, default_session_id: str = "",
+    ) -> tuple[WorkspaceServer, threading.Thread]:
+        server = create_server(workspaces, default_session_id=default_session_id)
         self.port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
@@ -224,30 +228,31 @@ class WorkspaceServerTests(unittest.TestCase):
         })[0], 400)
         self.assertFalse((self.first / "state.json").exists())
 
-    def test_bridge_does_not_follow_hub_redirects_or_return_the_bearer_token(self) -> None:
-        token = "test-server-side-secret"
-        (self.root / "token").write_text(token, encoding="utf-8")
-        redirect = threading.Event()
-        redirected = threading.Event()
+    def start_hub(
+        self, responses: dict[str, tuple[int, dict]],
+    ) -> Queue[tuple[str, str | None, dict | None]]:
+        requests: Queue[tuple[str, str | None, dict | None]] = Queue()
 
         class Hub(BaseHTTPRequestHandler):
             def log_message(self, fmt: str, *args: Any) -> None:
                 pass
 
-            def do_GET(self) -> None:
-                if self.path == "/sessions" and redirect.is_set():
-                    self.send_response(302)
+            def respond(self, data: dict | None = None) -> None:
+                requests.put((self.path, self.headers.get("Authorization"), data))
+                status, payload = responses.get(self.path, (404, {}))
+                body = json.dumps(payload).encode()
+                self.send_response(status)
+                if status == 302:
                     self.send_header("Location", "/redirected")
-                    self.end_headers()
-                    return
-                if self.path == "/redirected":
-                    redirected.set()
-                authorization = self.headers.get("Authorization")
-                body = json.dumps({"ok": True, "sessions": [{"session_id": authorization}]}).encode()
-                self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                self.respond()
+
+            def do_POST(self) -> None:
+                self.respond(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
 
         hub = ThreadingHTTPServer(("127.0.0.1", 0), Hub)
         worker = threading.Thread(target=hub.serve_forever)
@@ -255,17 +260,144 @@ class WorkspaceServerTests(unittest.TestCase):
         self.addCleanup(hub.server_close)
         self.addCleanup(worker.join, 3)
         self.addCleanup(hub.shutdown)
-        with patch.dict(os.environ, {"LIVE_PUSH_HOME": str(self.root), "LIVE_PUSH_PORT": str(hub.server_address[1])}):
-            self.start(self.first)
-            status, _, body = self.request("GET", "/api/live-push/sessions")
+        environ = patch.dict(
+            os.environ, {"LIVE_PUSH_HOME": str(self.root), "LIVE_PUSH_PORT": str(hub.server_address[1])},
+        )
+        environ.start()
+        self.addCleanup(environ.stop)
+        return requests
+
+    def test_session_discovery_authenticates_without_exposing_the_token(self) -> None:
+        token = "test-server-side-secret"
+        auth = f"Bearer {token}"
+        (self.root / "token").write_text(token, encoding="utf-8")
+        responses: dict[str, tuple[int, dict]] = {
+            "/healthz": (200, {"ok": True, "service": "live-push-hub"}),
+            "/sessions": (200, {"sessions": [
+                {"session_id": "review-session", "harness": "omp", "title": f"Review {token}", "cwd": "draft"},
+                {"session_id": auth, "harness": "omp"},
+                None,
+            ]}),
+        }
+        requests = self.start_hub(responses)
+        self.start(self.first)
+        self.assertNotIn(token.encode(), self.request("GET", "/w/review/")[2])
+        for route in ("/api/live-push/sessions", "/w/review/api/live-push/sessions"):
+            status, _, body = self.request("GET", route)
             self.assertEqual(status, 200)
-            self.assertTrue(json.loads(body)["hub_online"])
             self.assertNotIn(token.encode(), body)
-            redirect.set()
-            status, _, body = self.request("GET", "/w/review/api/live-push/sessions")
+            result = json.loads(body)
+            self.assertTrue(result["hub_online"])
+            self.assertEqual(len(result["sessions"]), 1)
+            self.assertEqual(result["sessions"][0]["session_id"], "review-session")
+            self.assertEqual(requests.get_nowait(), ("/healthz", None, None))
+            self.assertEqual(requests.get_nowait(), ("/sessions", auth, None))
+
+        responses["/sessions"] = (302, {})
+        status, _, body = self.request("GET", "/w/review/api/live-push/sessions")
+        self.assertEqual((status, json.loads(body)["sessions"]), (200, []))
+        self.assertEqual(requests.get_nowait(), ("/healthz", None, None))
+        self.assertEqual(requests.get_nowait(), ("/sessions", auth, None))
+        self.assertTrue(requests.empty())
+
+    def test_discovery_degrades_when_the_hub_or_credentials_are_unavailable(self) -> None:
+        self.start(self.first)
+        route = "/api/live-push/sessions"
+        with socket.socket() as offline:
+            offline.bind(("127.0.0.1", 0))
+            with patch.dict(os.environ, {
+                "LIVE_PUSH_HOME": str(self.root), "LIVE_PUSH_PORT": str(offline.getsockname()[1]),
+            }):
+                status, _, body = self.request("GET", route)
+        self.assertEqual((status, json.loads(body)), (200, {"hub_online": False, "sessions": []}))
+
+        responses = {"/healthz": (200, {"ok": True, "service": "other-service"})}
+        requests = self.start_hub(responses)
+        status, _, body = self.request("GET", route)
+        self.assertEqual((status, json.loads(body)), (200, {"hub_online": False, "sessions": []}))
+        self.assertEqual(requests.get_nowait(), ("/healthz", None, None))
+        responses["/healthz"] = (200, {"ok": True, "service": "live-push-hub"})
+        status, _, body = self.request("GET", route)
+        self.assertEqual(status, 200)
+        result = json.loads(body)
+        self.assertTrue(result["hub_online"])
+        self.assertEqual(result["sessions"], [])
+        self.assertTrue(result["warning"])
+        self.assertEqual(requests.get_nowait(), ("/healthz", None, None))
+        status, _, body = self.request("POST", "/w/review/api/live-push/send", {"session_id": "manual"})
+        self.assertEqual((status, json.loads(body)["ok"]), (503, False))
+        self.assertTrue(requests.empty())
+
+    def test_each_workspace_wakes_its_own_target_with_its_latest_saved_review(self) -> None:
+        token = "test-server-side-secret"
+        (self.root / "token").write_text(token, encoding="utf-8")
+        responses = {"/send": (200, {"ok": True, "request_id": token})}
+        requests = self.start_hub(responses)
+        cases = {
+            "north": (self.first, "north-session", "omp", "北区批注"),
+            "south": (self.second, "fallback-session", "antigravity", "南区批注"),
+        }
+        manifest = self.first / "coedit.json"
+        write_json(manifest, {**json.loads(manifest.read_text(encoding="utf-8")), "session_id": "north-session"})
+        self.start(f"north={self.first}", f"south={self.second}", default_session_id="fallback-session")
+        for name, (_, target, _, comment) in cases.items():
+            status, _, page = self.request("GET", f"/w/{name}/")
             self.assertEqual(status, 200)
-            self.assertEqual(json.loads(body)["sessions"], [])
-            self.assertFalse(redirected.is_set())
+            self.assertNotIn(token.encode(), page)
+            [manual] = [
+                attrs for attrs in ReviewMarkup(page.decode()).attributes("input")
+                if attrs.get("id") == "push-session-manual"
+            ]
+            self.assertEqual(manual["value"], target)
+            for version in ("过期批注", comment):
+                state = {"schema": "coedit-state/v1", "items": {
+                    "intro": {"status": "revise", "choice": "__keep_source__", "comment": version},
+                    "untouched": {"status": "pending", "choice": "", "comment": " "},
+                }}
+                self.assertEqual(self.request("POST", f"/w/{name}/api/state", state)[0], 200)
+
+        def send(name: str) -> tuple[int, dict[str, str], bytes]:
+            _, target, harness, _ = cases[name]
+            return self.request("POST", f"/w/{name}/api/live-push/send", {"session_id": target, "harness": harness})
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for status, _, body in pool.map(send, cases):
+                self.assertEqual((status, json.loads(body)["ok"]), (200, True))
+                self.assertNotIn(token.encode(), body)
+        sent = {}
+        for _ in cases:
+            path, auth, payload = requests.get_nowait()
+            self.assertEqual((path, auth), ("/send", f"Bearer {token}"))
+            assert payload is not None
+            sent[payload["session_id"]] = payload
+        self.assertEqual(set(sent), {"north-session", "fallback-session"})
+        for name, (directory, target, harness, comment) in cases.items():
+            payload = sent[target]
+            self.assertEqual((payload["deliver_as"], payload["harness"]), ("auto", harness))
+            digest = payload["message"]
+            for text in (f"工作区：{name}", str(directory.resolve()), str(directory.resolve() / "state.json"),
+                         "需修改", "保留原文", comment):
+                self.assertIn(text, digest)
+            for text in ("过期批注", "untouched", "南区批注" if name == "north" else "北区批注"):
+                self.assertNotIn(text, digest)
+
+        for invalid in ({}, {"session_id": " "}, {"session_id": 123}, {"session_id": "valid", "harness": []}):
+            self.assertEqual(self.request("POST", "/w/north/api/live-push/send", invalid)[0], 400)
+        self.assertTrue(requests.empty())
+
+        status, _, body = self.request("POST", "/w/north/api/live-push/send", {"session_id": " pasted-session "})
+        self.assertEqual((status, json.loads(body)["ok"]), (200, True))
+        path, _, payload = requests.get_nowait()
+        self.assertEqual(path, "/send")
+        assert payload is not None
+        self.assertEqual(payload["session_id"], "pasted-session")
+        self.assertNotIn("harness", payload)
+
+        responses["/send"] = (409, {"ok": False, "error": f"Bearer {token}", "detail": "private Hub detail"})
+        status, _, body = send("north")
+        self.assertEqual((status, json.loads(body)["ok"]), (409, False))
+        self.assertNotIn(token.encode(), body)
+        self.assertNotIn(b"private Hub detail", body)
 
     def test_concurrent_state_requests_read_whole_snapshots_and_do_not_cross_workspaces(self) -> None:
         self.start(f"north={self.first}", f"south={self.second}")

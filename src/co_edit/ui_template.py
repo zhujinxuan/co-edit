@@ -458,8 +458,9 @@ APP_SCRIPT = r"""
     }
   } catch {}
 
-  let state = {};
-  let dirty = false;
+  let stateVersion = 0;
+  let queuedVersion = -1;
+  let saveQueue = Promise.resolve(false);
   let saveTimer = null;
 
   function report(text, kind = "info") {
@@ -580,57 +581,76 @@ APP_SCRIPT = r"""
       if (commentEl && typeof row.comment === "string") commentEl.value = row.comment;
       refreshCardBadges(card);
     }
-    state = readUiState();
   }
 
-  async function persistState(immediate = false) {
-    const payload = readUiState();
-    state = payload;
+  function editState() {
+    stateVersion++;
     try {
-      localStorage.setItem(storageKey, JSON.stringify(payload));
+      localStorage.setItem(storageKey, JSON.stringify(readUiState()));
     } catch {}
 
+    stateStatus.dataset.unsaved = "true";
+    stateStatus.dataset.ok = "false";
+    stateStatus.dataset.error = "false";
     if (!serverMode) {
-      dirty = true;
-      stateStatus.dataset.unsaved = "true";
       stateStatus.textContent = "离线模式：已暂存浏览器缓存，点击「导出批注 JSON」保存文件。";
       return;
     }
 
-    const doSave = async () => {
+    stateStatus.textContent = "正在保存…";
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(queueSave, 450);
+  }
+
+  function queueSave() {
+    clearTimeout(saveTimer);
+    const version = stateVersion;
+    if (version === queuedVersion) return saveQueue;
+    queuedVersion = version;
+
+    // Finish any older write before sending the next one; skip snapshots superseded in the queue.
+    saveQueue = saveQueue.then(async () => {
+      if (version !== stateVersion) return false;
       try {
         const res = await fetch(apiUrl("state"), {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify(payload)
+          body: JSON.stringify(readUiState())
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        dirty = false;
+      } catch (err) {
+        if (version === queuedVersion) queuedVersion = -1;
+        if (version === stateVersion) {
+          stateStatus.dataset.unsaved = "true";
+          stateStatus.dataset.error = "true";
+          stateStatus.textContent = `自动保存失败：${err.message}`;
+        }
+        return false;
+      }
+      if (version === stateVersion) {
         stateStatus.dataset.unsaved = "false";
+        stateStatus.dataset.error = "false";
         stateStatus.dataset.ok = "true";
         stateStatus.textContent = `已自动保存到磁盘 (${new Date().toLocaleTimeString()})`;
-      } catch (err) {
-        dirty = true;
-        stateStatus.dataset.unsaved = "true";
-        stateStatus.dataset.error = "true";
-        stateStatus.textContent = `自动保存失败：${err.message}`;
       }
-    };
+      return true;
+    });
+    return saveQueue;
+  }
 
-    if (saveTimer) clearTimeout(saveTimer);
-    if (immediate) {
-      await doSave();
-    } else {
-      stateStatus.dataset.unsaved = "true";
-      stateStatus.textContent = "正在保存…";
-      saveTimer = setTimeout(doSave, 450);
-    }
+  async function flushState() {
+    let version, saved;
+    do {
+      version = stateVersion;
+      saved = await queueSave();
+    } while (version !== stateVersion);
+    return saved;
   }
 
   for (const card of hunks) {
     const onChange = () => {
       refreshCardBadges(card);
-      persistState(false);
+      editState();
     };
     card.querySelectorAll("select[data-field], textarea[data-field]").forEach(el => {
       el.addEventListener("input", onChange);
@@ -682,8 +702,7 @@ APP_SCRIPT = r"""
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-    dirty = false;
-    stateStatus.dataset.unsaved = "false";
+    if (!serverMode) stateStatus.dataset.unsaved = "false";
     report("已导出审阅状态 JSON。", "ok");
   });
 
@@ -707,7 +726,8 @@ APP_SCRIPT = r"""
       } else {
         throw new Error("不支持的批注文件格式");
       }
-      await persistState(true);
+      editState();
+      if (serverMode && !await flushState()) throw new Error("未能保存到磁盘");
       report(`已导入「${file.name}」。`, "ok");
     } catch (err) {
       report(`导入失败：${err.message}`, "error");
@@ -724,11 +744,12 @@ APP_SCRIPT = r"""
       return;
     }
 
+    const initialVersion = stateVersion;
     try {
       const res = await fetch(apiUrl("state"));
       if (res.ok) {
         const diskState = await res.json();
-        if (diskState && diskState.items) applyStateToUi(diskState);
+        if (stateVersion === initialVersion && diskState && diskState.items) applyStateToUi(diskState);
       }
     } catch {}
 
@@ -748,28 +769,60 @@ APP_SCRIPT = r"""
     const sessionManual = document.getElementById("push-session-manual");
     const refreshSessBtn = document.getElementById("push-refresh");
     const pushBtn = document.getElementById("push-send");
+    const targetKey = workspaceStorageKey("live-push-target");
+    let target = { session_id: sessionManual.value.trim() };
+    try {
+      const previous = JSON.parse(localStorage.getItem(targetKey));
+      if (typeof previous?.session_id === "string") {
+        target = { session_id: previous.session_id, harness: previous.harness };
+        sessionManual.value = target.session_id;
+      }
+    } catch {}
+
+    function syncSelection() {
+      sessionSelect.value = target.harness ? JSON.stringify(target) : "";
+      if (sessionSelect.selectedIndex === -1) sessionSelect.selectedIndex = 0;
+    }
+
+    function rememberTarget(next) {
+      target = next;
+      try { localStorage.setItem(targetKey, JSON.stringify(target)); } catch {}
+      syncSelection();
+    }
+
+    sessionManual.addEventListener("input", () => {
+      rememberTarget({ session_id: sessionManual.value.trim() });
+    });
+    sessionSelect.addEventListener("change", () => {
+      if (sessionSelect.value) {
+        const selected = JSON.parse(sessionSelect.value);
+        sessionManual.value = selected.session_id;
+        rememberTarget(selected);
+      } else {
+        rememberTarget({ session_id: sessionManual.value.trim() });
+      }
+    });
 
     async function loadSessions() {
       try {
         const res = await fetch(apiUrl("live-push/sessions"));
         const data = await res.json();
-        if (data.hub_online) {
+        if (data.hub_online && !data.warning && !data.error) {
           hubBadge.textContent = `live-push 在线 (${data.sessions.length} 会话)`;
           hubBadge.className = "hub-badge online";
         } else {
-          hubBadge.textContent = "live-push 离线";
+          hubBadge.textContent = data.warning || data.error || "live-push 离线";
           hubBadge.className = "hub-badge offline";
         }
-        const prev = sessionSelect.value;
-        sessionSelect.innerHTML = '<option value="">选择活跃会话（或右侧粘贴 Session ID）</option>';
+        sessionSelect.length = 1;
         for (const s of data.sessions || []) {
           const opt = document.createElement("option");
-          opt.value = `${s.harness}::${s.session_id}`;
+          opt.value = JSON.stringify({ session_id: s.session_id, harness: s.harness });
           const label = s.title ? `${s.harness} · ${s.title}` : `${s.harness} · ${s.session_id.slice(0, 12)}`;
           opt.textContent = `${label} (${s.cwd || ""})`;
           sessionSelect.append(opt);
         }
-        if (prev) sessionSelect.value = prev;
+        syncSelection();
       } catch {
         hubBadge.textContent = "live-push 不可达";
         hubBadge.className = "hub-badge offline";
@@ -777,25 +830,19 @@ APP_SCRIPT = r"""
     }
 
     refreshSessBtn?.addEventListener("click", loadSessions);
-    pushBtn?.addEventListener("click", async () => {
-      await persistState(true);
-      let harness = "";
-      let sessionId = sessionManual.value.trim();
-      if (!sessionId && sessionSelect.value) {
-        const parts = sessionSelect.value.split("::");
-        harness = parts[0] || "";
-        sessionId = parts[1] || "";
-      }
+    pushBtn.addEventListener("click", async () => {
+      const { session_id: sessionId, harness } = target;
       if (!sessionId) {
         report("请先在下拉框选择会话，或在对话框运行 /live-push-id 后粘贴 Session ID。", "error");
         return;
       }
       pushBtn.disabled = true;
       try {
+        if (!await flushState()) throw new Error("审阅状态未保存，未推送");
         const res = await fetch(apiUrl("live-push/send"), {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ session_id: sessionId, harness: harness || undefined })
+          body: JSON.stringify({ session_id: sessionId, harness })
         });
         const out = await res.json();
         if (!res.ok || !out.ok) {
@@ -809,6 +856,7 @@ APP_SCRIPT = r"""
       }
     });
 
+    pushBtn.disabled = false;
     loadSessions();
   }
 
@@ -1107,11 +1155,11 @@ def render_page(
         <div class="live-push-bar">
           <span id="hub-badge" class="hub-badge">检测 live-push…</span>
           <select id="push-session-select" aria-label="选择目标 Agent 会话">
-            <option value="">加载会话中…</option>
+            <option value="">选择活跃会话（或右侧粘贴 Session ID）</option>
           </select>
           <input type="text" id="push-session-manual" value="{escape(default_session_id)}" placeholder="或粘贴 /live-push-id" size="26">
           <button type="button" id="push-refresh">刷新会话</button>
-          <button type="button" class="push-btn" id="push-send">推送审阅意见给 Agent</button>
+          <button type="button" class="push-btn" id="push-send" disabled>推送审阅意见给 Agent</button>
         </div>
         """
 
