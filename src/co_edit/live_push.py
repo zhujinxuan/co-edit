@@ -6,7 +6,18 @@ import json
 import os
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
-from typing import Any
+
+HUB_HARNESSES = ("omp", "antigravity")
+
+_SEND_ERRORS = {
+    400: "live-push Hub 拒绝了请求",
+    401: "live-push Hub 认证失败",
+    404: "live-push Hub 找不到目标会话",
+    409: "目标会话的 live-push 工作进程离线",
+    502: "live-push Hub 未能投递审阅意见",
+    504: "等待 live-push 投递超时",
+}
+_UNREACHABLE = "live-push Hub 不可达或响应无效"
 
 
 def _live_push_config() -> tuple[int, str]:
@@ -21,14 +32,25 @@ def _live_push_config() -> tuple[int, str]:
     return port, token
 
 
-def _redact_token(value: Any, token: str) -> Any:
-    if isinstance(value, str):
-        return value.replace(token, "[redacted]")
-    if isinstance(value, list):
-        return [_redact_token(item, token) for item in value]
-    if isinstance(value, dict):
-        return {_redact_token(key, token): _redact_token(item, token) for key, item in value.items()}
-    return value
+def _session_summaries(rows: list, token: str) -> list[dict[str, str]]:
+    sessions = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        session_id = row.get("session_id")
+        harness = row.get("harness")
+        if (
+            not isinstance(session_id, str) or not session_id.strip() or token in session_id
+            or harness not in HUB_HARNESSES
+        ):
+            continue
+        summary = {"session_id": session_id, "harness": harness}
+        for key in ("title", "cwd"):
+            value = row.get(key)
+            if isinstance(value, str):
+                summary[key] = value.replace(token, "[redacted]")
+        sessions.append(summary)
+    return sessions
 
 
 def _hub_json(
@@ -49,7 +71,7 @@ def _hub_json(
         data = json.loads(response.read())
         if not isinstance(data, dict):
             raise ValueError("expected live-push response object")
-        return response.status, _redact_token(data, token) if token else data
+        return response.status, data
     finally:
         connection.close()
 
@@ -58,17 +80,18 @@ def live_push_sessions() -> dict:
     try:
         port, token = _live_push_config()
         status, health = _hub_json(port, "/healthz", timeout=1.5)
-        if status != 200 or not health.get("ok"):
+        if status != 200 or health.get("ok") is not True or health.get("service") != "live-push-hub":
             return {"hub_online": False, "sessions": []}
     except (OSError, ValueError, HTTPException, RecursionError):
         return {"hub_online": False, "sessions": []}
 
     if not token:
-        return {"hub_online": True, "sessions": [], "warning": "missing ~/.live-push/token"}
+        return {"hub_online": True, "sessions": [], "warning": "未找到 live-push token"}
     try:
         status, data = _hub_json(port, "/sessions", timeout=2.0, token=token)
-        if status == 200 and isinstance(data.get("sessions"), list):
-            return {"hub_online": True, "sessions": data["sessions"]}
+        rows = data.get("sessions")
+        if status == 200 and isinstance(rows, list):
+            return {"hub_online": True, "sessions": _session_summaries(rows, token)}
     except (OSError, ValueError, HTTPException, RecursionError):
         pass
     return {"hub_online": True, "sessions": [], "error": "无法读取 live-push 会话"}
@@ -80,7 +103,7 @@ def live_push_send(session_id: str, message: str, title: str, harness: str | Non
     except ValueError:
         return 503, {"ok": False, "error": "live-push 端口配置错误"}
     if not token:
-        return 503, {"ok": False, "error": "未找到 ~/.live-push/token，请确认 live-push Hub 已启动"}
+        return 503, {"ok": False, "error": "未找到 live-push token，请确认 Hub 已启动"}
     payload: dict = {
         "session_id": session_id,
         "message": message,
@@ -91,9 +114,14 @@ def live_push_send(session_id: str, message: str, title: str, harness: str | Non
     if harness:
         payload["harness"] = harness
     try:
-        return _hub_json(port, "/send", timeout=12.0, token=token, payload=payload)
+        status, data = _hub_json(port, "/send", timeout=12.0, token=token, payload=payload)
     except (OSError, ValueError, HTTPException, RecursionError):
-        return 502, {"ok": False, "error": "live-push Hub 不可达或响应无效"}
+        return 502, {"ok": False, "error": _UNREACHABLE}
+    if status == 200 and data.get("ok") is True:
+        return 200, {"ok": True}
+    if status in _SEND_ERRORS:
+        return status, {"ok": False, "error": _SEND_ERRORS[status]}
+    return 502, {"ok": False, "error": _UNREACHABLE}
 
 
 def format_push_message(workspace_dir: Path, state_path: Path, meta: dict, state: dict) -> str:
@@ -104,7 +132,8 @@ def format_push_message(workspace_dir: Path, state_path: Path, meta: dict, state
 
     lines = [
         f"[co-edit 审阅反馈] {meta.get('title', workspace_dir.name)}",
-        f"工作区：{workspace_dir}",
+        f"工作区：{meta['workspace_id']}",
+        f"工作区路径：{workspace_dir}",
         f"状态文件：{state_path}",
         "",
     ]
