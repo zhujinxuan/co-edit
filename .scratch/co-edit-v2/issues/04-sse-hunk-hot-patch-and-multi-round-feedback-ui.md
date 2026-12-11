@@ -6,13 +6,18 @@
 
 **Blocked by:** 01: Proactive Antigravity announce, background Hub poller & SSE session push; 02: Per-hunk round/reply schema, content hashing & `state.json` push watermarks; 03: Strictly per-hunk manual async push & single-hunk wake digest
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] Add `GET /w/<name>/api/hunks?ids=id1,id2` in `src/co_edit/server.py` returning `review_revision` and per-hunk `{hunk_hash, round, agent_reply, reply_history, status_badge, lanes: {source, notes, <proposal_id>...}}`, returning `400` on missing/empty `ids` and `404` on unknown hunk IDs.
-- [ ] Upgrade `GET /w/<name>/api/events` in `src/co_edit/server.py` to compare structural fingerprints and per-hunk `hunk_hash` maps on disk changes: emit `event: hunks_updated` with `{"hunk_ids": [...], "review_revision": "..."}` when only hunk content changed, and emit `event: reload` when manifest structure changed or files fail to parse.
-- [ ] Update `src/co_edit/ui_template.py` to:
-  - Render per-hunk `round` badge, `agent_reply` callout card, and collapsible `<details>` `reply_history` block (`查看历史轮次 (N)`) in the `comment` lane header.
-  - Handle `event: hunks_updated` by fetching `/w/<name>/api/hunks?ids=...` and patching ONLY the changed hunk's `source`/`notes`/`proposal` lane content containers and feedback header in place, never touching other hunks' DOM or scroll position.
-  - Protect active typing: if the changed hunk's `comment` textarea is unfocused and its value still equals `pushed_comment` (non-empty), archive the previous comment into a collapsible `上轮已推送批注` note, clear the textarea, reset `revise` → `pending`, and save `state.json`; otherwise leave `textarea.value` and focus untouched.
-  - Apply a brief visual highlight pulse on patched hunk cards and keep the top reload banner for `event: reload`.
-- [ ] Automated `unittest` coverage verifies `event: hunks_updated` on single-hunk JSON edit, `event: reload` on manifest column/order edit, `/api/hunks` payload accuracy and error codes, and rendered `agent_reply` / `reply_history` HTML.
+- [x] `GET /w/<name>/api/hunks?ids=id1,id2` serves the current review revision, rendered lanes, hunk hash, round, reply, history, and status badge. Missing or empty IDs return `400`; unknown IDs return `404`.
+- [x] Workspace SSE emits `hunks_updated` for content-only changes and `reload` for structural changes or parse failures without interrupting `sessions` events.
+- [x] Comment lanes show the round, latest reply, and collapsed prior-round history. A short pulse highlights the updated card; structural changes keep the reload banner.
+- [x] The browser patches only the updated cards’ replaceable lanes and feedback, leaves expanded DOCX context in place, and never replaces or refocuses the textarea.
+- [x] After an agent update, an unfocused textarea is cleared only if it still matches the exact nonblank comment in the delivery receipt. The comment is shown under `上轮已推送批注`, `revise` resets to `pending`, and the normal autosave records the change.
+- [x] Loopback and rendering regressions cover the patch endpoint, initial/reconnected streams, a single-hunk edit, structural/parse reloads, and escaped round feedback on the rendered page.
+
+## Answer
+
+- The initial `workspace` frame follows `sessions` on every connection. It carries `structural_fingerprint`, `review_revision`, and `hunk_hashes` so a tab can reconcile edits made before subscribing or while disconnected.
+- The browser sends the page’s structural fingerprint with each patch fetch; a mismatch returns `409`. Patch requests are serialized and a hunk notified during a request is fetched again rather than updated from a potentially older response.
+- The push receipt and patch both check the archive rule. A patch that races a pending push waits for the exact sent comment from the successful receipt, rather than clearing based on an older watermark.
+- Worker changes are ready for centralized automated and browser verification.

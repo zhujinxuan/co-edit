@@ -15,6 +15,7 @@ from typing import Any
 from unittest.mock import patch
 
 from co_edit.server import WorkspaceServer, create_server
+from co_edit.workspace import atomic_write_json
 from tests.test_core_cli import PNG, ReviewMarkup, write_docx
 
 
@@ -69,7 +70,7 @@ class WorkspaceServerTests(unittest.TestCase):
         finally:
             connection.close()
 
-    def events(self, directory: str) -> http.client.HTTPResponse:
+    def events(self, directory: str, *, initial_workspace: bool = True) -> http.client.HTTPResponse:
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
         self.addCleanup(connection.close)
         connection.request("GET", f"/w/{directory}/api/events")
@@ -79,6 +80,8 @@ class WorkspaceServerTests(unittest.TestCase):
         self.assertIn("text/event-stream", response.headers["Content-Type"])
         self.assertEqual(self.event_frame(response), b": connected\n")
         self.assertTrue(self.event_frame(response).startswith(b"event: sessions\n"))
+        if initial_workspace:
+            self.expect_event(response, "workspace")
         return response
 
     def event_frame(self, response: http.client.HTTPResponse) -> bytes:
@@ -87,13 +90,18 @@ class WorkspaceServerTests(unittest.TestCase):
             lines.append(line)
         return b"".join(lines)
 
-    def expect_reload(self, response: http.client.HTTPResponse) -> None:
-        for _ in range(3):
+    def expect_event(self, response: http.client.HTTPResponse, name: str) -> dict:
+        for _ in range(4):
             frame = self.event_frame(response)
             if not frame.startswith(b":"):
-                self.assertEqual(frame, b"event: reload\ndata: {}\n")
-                return
-        self.fail("expected a reload event")
+                event, _, data = frame.partition(b"\n")
+                self.assertEqual(event, f"event: {name}".encode())
+                self.assertTrue(data.startswith(b"data: "))
+                return json.loads(data.removeprefix(b"data: "))
+        self.fail(f"expected a {name} event")
+
+    def expect_reload(self, response: http.client.HTTPResponse) -> None:
+        self.assertEqual(self.expect_event(response, "reload"), {"reason": "structure"})
 
     def test_single_workspace_redirects_to_a_live_page(self) -> None:
         server, _ = self.start(self.first)
@@ -126,6 +134,74 @@ class WorkspaceServerTests(unittest.TestCase):
         self.assertIn(b"Fresh revision", current)
         self.assertNotEqual(config["review_revision"], get_config(current.decode())["review_revision"])
         self.assertEqual(config["workspace_storage_id"], get_config(current.decode())["workspace_storage_id"])
+
+    def test_hunk_endpoint_returns_only_requested_lane_payloads(self) -> None:
+        manifest = self.first / "coedit.json"
+        write_json(manifest, {**json.loads(manifest.read_text(encoding="utf-8")), "columns": [
+            {"id": "source", "role": "source", "label": "Source"},
+            {"id": "notes", "role": "notes", "label": "Notes"},
+            {"id": "option-a", "role": "proposal", "label": "A"},
+            {"id": "option-b", "role": "proposal", "label": "B"},
+            {"id": "comment", "role": "comment", "label": "Review"},
+        ]})
+        history = [{"round": 1, "comment": "Clarify", "reply": "First reply", "at": "2026-11-30"}]
+        write_json(self.first / "sections/revisions.json", [
+            {
+                "id": "intro", "source": "Original", "notes": ["Reviewer guide"], "status": "Agent <ready>",
+                "proposals": {"option-a": "New draft", "option-b": "Alternative"},
+                "round": 2, "agent_reply": "I clarified it.", "reply_history": history,
+            },
+            {"id": "other", "proposal": "Another hunk"},
+            {"id": "part, one", "proposal": "Includes a delimiter in the stable hunk ID"},
+        ])
+        self.start(self.first)
+        status, _, raw = self.request("GET", "/w/review/api/hunks?ids=intro")
+        self.assertEqual(status, 200)
+        payload = json.loads(raw)
+        page = self.request("GET", "/w/review/")[2].decode()
+        self.assertEqual(payload["review_revision"], get_config(page)["review_revision"])
+        self.assertEqual(list(payload["hunks"]), ["intro"])
+        hunk = payload["hunks"]["intro"]
+        [card] = [attrs for attrs in ReviewMarkup(page).attributes("article") if attrs.get("data-hunk-id") == "intro"]
+        self.assertRegex(hunk["hunk_hash"], r"^[a-f0-9]{64}$")
+        self.assertEqual(hunk["hunk_hash"], card["data-hunk-hash"])
+        self.assertEqual(
+            (hunk["round"], hunk["agent_reply"], hunk["reply_history"]),
+            (2, "I clarified it.", history),
+        )
+        self.assertEqual(hunk["status_badge"], '<span class="badge">Agent &lt;ready&gt;</span>')
+        self.assertEqual(set(hunk["lanes"]), {"source", "notes", "option-a", "option-b"})
+        for lane, text in (("source", "Original"), ("notes", "Reviewer guide"),
+                           ("option-a", "New draft"), ("option-b", "Alternative")):
+            self.assertIn(text, hunk["lanes"][lane])
+        for query in ("", "?ids=", "?ids=,", "?ids=%2C", "?ids=intro,", "?ids=intro&ids=other"):
+            with self.subTest(query=query):
+                self.assertEqual(self.request("GET", f"/w/review/api/hunks{query}")[0], 400)
+        self.assertEqual(self.request("GET", "/w/review/api/hunks?ids=intro,missing")[0], 404)
+        both = self.request("GET", "/w/review/api/hunks?ids=other,intro")
+        self.assertEqual(both[0], 200)
+        self.assertEqual(list(json.loads(both[2])["hunks"]), ["other", "intro"])
+        status, _, raw = self.request("GET", "/w/review/api/hunks?ids=part%2C%20one,intro")
+        self.assertEqual(status, 200)
+        self.assertEqual(list(json.loads(raw)["hunks"]), ["part, one", "intro"])
+        self.assertEqual(self.request("GET", "/w/review/api/hunks?ids=other%2Cintro")[0], 200)
+
+    def test_page_shows_round_reply_and_collapsed_history_as_text_above_review_input(self) -> None:
+        write_json(self.first / "sections/revisions.json", [{
+            "id": "intro", "round": 3, "agent_reply": "Corrected <total>.",
+            "reply_history": [{"round": 2, "comment": "Check <sum>", "reply": "Used <source>."}],
+        }])
+        self.start(self.first)
+        page = self.request("GET", "/w/review/")[2].decode()
+        card = page[page.index('<article class="review-section" id="hunk-intro"'):page.index("</article>")]
+        comment_lane = card[card.index('data-col-role="comment"'):card.index("</textarea>")]
+        self.assertIn('data-hunk-round>第 3 轮</span>', comment_lane)
+        self.assertIn("Corrected &lt;total&gt;.", comment_lane)
+        self.assertIn("<summary>查看历史轮次 (1)</summary>", comment_lane)
+        self.assertIn("Check &lt;sum&gt;", comment_lane)
+        self.assertIn("Used &lt;source&gt;.", comment_lane)
+        [history] = [attrs for attrs in ReviewMarkup(comment_lane).attributes("details") if "data-reply-history" in attrs]
+        self.assertNotIn("open", history)
 
     def test_launcher_and_named_workspaces_render_independently(self) -> None:
         write_docx(self.second / "baseline.docx")
@@ -626,6 +702,73 @@ class WorkspaceServerTests(unittest.TestCase):
         response, _, body = self.request("GET", state_url)
         self.assertEqual((response, json.loads(body)), (200, valid))
 
+    def test_sse_syncs_current_hashes_on_each_connection(self) -> None:
+        self.start(self.first)
+        original = get_config(self.request("GET", "/w/review/")[2].decode())
+        revisions = self.first / "sections/revisions.json"
+        atomic_write_json(revisions, [{"id": "intro", "proposal": "Written before subscribing", "round": 2}])
+        first = self.events("review", initial_workspace=False)
+        before = self.expect_event(first, "workspace")
+        self.assertEqual(before["structural_fingerprint"], original["structural_fingerprint"])
+        self.assertNotEqual(before["review_revision"], original["review_revision"])
+        first.close()
+
+        atomic_write_json(revisions, [{"id": "intro", "proposal": "Written while disconnected", "round": 3}])
+        reconnected = self.events("review", initial_workspace=False)
+        after = self.expect_event(reconnected, "workspace")
+        self.assertEqual(after["structural_fingerprint"], before["structural_fingerprint"])
+        self.assertNotEqual(after["review_revision"], before["review_revision"])
+        self.assertNotEqual(after["hunk_hashes"]["intro"], before["hunk_hashes"]["intro"])
+        patch_url = f"/w/review/api/hunks?ids=intro&structure={after['structural_fingerprint']}"
+        status, _, raw = self.request("GET", patch_url)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["hunks"]["intro"]["hunk_hash"], after["hunk_hashes"]["intro"])
+
+        manifest = self.first / "coedit.json"
+        atomic_write_json(manifest, {**json.loads(manifest.read_text(encoding="utf-8")), "columns": [
+            {"id": "proposal", "role": "proposal", "label": "Draft"},
+            {"id": "comment", "role": "comment", "label": "Review"},
+        ]})
+        self.assertEqual(self.request("GET", patch_url)[0], 409)
+        self.expect_reload(reconnected)
+
+    def test_sse_reports_only_changed_hunk_then_reload_for_reorder_or_parse_failure(self) -> None:
+        revisions = self.first / "hunks/main.json"
+        write_json(self.first / "coedit.json", {"workspace_id": "review"})
+        intro = {"id": "intro", "proposal": "Before"}
+        other = {"id": "other", "proposal": "Unchanged"}
+        write_json(revisions, [intro, other])
+        self.start(self.first)
+        stream = self.events("review")
+        revised = {
+            **intro, "proposal": "After", "round": 2, "agent_reply": "Updated",
+            "reply_history": [{"round": 1, "reply": "First draft"}],
+        }
+        atomic_write_json(revisions, [revised, other])
+        event = self.expect_event(stream, "hunks_updated")
+        self.assertEqual(event["hunk_ids"], ["intro"])
+        status, _, raw = self.request("GET", "/w/review/api/hunks?ids=intro")
+        self.assertEqual(status, 200)
+        payload = json.loads(raw)
+        self.assertEqual(payload["review_revision"], event["review_revision"])
+        self.assertIn("After", payload["hunks"]["intro"]["lanes"]["proposal"])
+        atomic_write_json(revisions, [other, revised])
+        self.expect_reload(stream)
+        revisions.write_text("[", encoding="utf-8")
+        self.expect_reload(stream)
+
+    def test_sse_reloads_when_the_bound_baseline_changes(self) -> None:
+        manifest = self.first / "coedit.json"
+        baseline = self.first / "baseline.docx"
+        write_docx(baseline)
+        write_json(manifest, {**json.loads(manifest.read_text(encoding="utf-8")), "baseline_docx": baseline.name})
+        self.start(self.first)
+        stream = self.events("review")
+        replacement = self.first / "replacement.docx"
+        write_docx(replacement, images=True)
+        replacement.replace(baseline)
+        self.expect_reload(stream)
+
     def test_sse_ignores_state_temp_and_unrelated_files_and_stops_on_shutdown(self) -> None:
         server, thread = self.start(f"north={self.first}", f"south={self.second}")
         north = self.events("north")
@@ -633,16 +776,16 @@ class WorkspaceServerTests(unittest.TestCase):
         self.assertEqual(self.request("POST", "/w/north/api/state", {"schema": "coedit-state/v1", "items": {}})[0], 200)
         write_json(self.first / "sections/revisions.json.tmp", [])
         write_json(self.first / "unrelated.json", {})
-        write_json(self.second / "sections/revisions.json", [{"id": "intro", "proposal": "Only south changed"}])
-        self.expect_reload(south)
+        atomic_write_json(self.second / "sections/revisions.json", [{"id": "intro", "proposal": "Only south changed"}])
+        self.assertEqual(self.expect_event(south, "hunks_updated")["hunk_ids"], ["intro"])
         self.assertTrue(self.event_frame(north).startswith(b":"))
-        write_json(self.first / "sections/revisions.json", [{"id": "intro", "proposal": "A longer north revision"}])
-        self.expect_reload(north)
+        atomic_write_json(self.first / "sections/revisions.json", [{"id": "intro", "proposal": "A longer north revision"}])
+        self.assertEqual(self.expect_event(north, "hunks_updated")["hunk_ids"], ["intro"])
         self.assertTrue(self.event_frame(south).startswith(b":"))
         write_json(self.first / "replacement.json", [])
-        write_json(self.first / "coedit.json", {"groups": [{"id": "main", "file": "replacement.json"}]})
+        atomic_write_json(self.first / "coedit.json", {"groups": [{"id": "main", "file": "replacement.json"}]})
         self.expect_reload(north)
-        write_json(self.first / "replacement.json", [{"id": "live manifest change"}])
+        atomic_write_json(self.first / "replacement.json", [{"id": "live manifest change"}])
         self.expect_reload(north)
         server.shutdown()
         thread.join(timeout=3)

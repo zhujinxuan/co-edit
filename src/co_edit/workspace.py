@@ -566,6 +566,7 @@ def load_workspace(
         source_name=snapshot.source_name,
         source_sha=snapshot.source_sha256,
         review_revision=snapshot.review_revision,
+        structural_fingerprint=snapshot.structural_fingerprint,
         columns=snapshot.columns,
         groups=snapshot.groups,
         references=snapshot.references,

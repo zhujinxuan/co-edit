@@ -184,6 +184,11 @@ class SessionSubscriptionTests(unittest.TestCase):
         initial = {"hub_online": True, "hub_pid": 701, "sessions": []}
         for tab in tabs:
             self.assertEqual(next_snapshot(tab), initial)
+            self.assertEqual(tab.readline(), b"event: workspace\n")
+            data = tab.readline()
+            self.assertTrue(data.startswith(b"data: "))
+            self.assertEqual(json.loads(data.removeprefix(b"data: "))["hunk_hashes"], {})
+            self.assertEqual(tab.readline(), b"\n")
         online = {"session_id": "verified", "harness": "antigravity"}
         self.responses["/sessions"] = (200, {"sessions": [online]})
         for tab in tabs:

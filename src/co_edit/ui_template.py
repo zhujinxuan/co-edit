@@ -256,6 +256,28 @@ select, input[type="text"] {
 .panel-content p { white-space: pre-wrap; }
 .panel-content p + p { margin-top: .5rem; }
 
+.hunk-feedback { margin-bottom: .65rem; }
+.hunk-feedback:not(:has(> :not([hidden]))) { display: none; }
+.hunk-feedback > :not([hidden]) ~ :not([hidden]) { margin-top: .4rem; }
+.agent-reply {
+  padding: .5rem .65rem;
+  border: 1px solid #99e0d8;
+  border-radius: .34rem;
+  background: #f0fdfa;
+  color: #115e59;
+}
+.hunk-feedback details {
+  padding: .35rem .55rem;
+  border: 1px solid var(--border);
+  border-radius: .34rem;
+  background: #f8fafc;
+}
+.hunk-feedback summary { cursor: pointer; }
+.hunk-feedback details[open] summary { margin-bottom: .35rem; }
+.hunk-feedback ol { padding-inline-start: 1.4rem; }
+.hunk-feedback li + li { margin-top: .45rem; }
+.hunk-feedback small { margin-inline-start: .5rem; color: var(--muted); }
+
 .proposal-figure {
   margin: .5rem 0;
   padding: .5rem;
@@ -700,6 +722,24 @@ APP_SCRIPT = r"""
     refreshPushControls(card);
   }
 
+  function archivePushedComment(card) {
+    const id = card.dataset.hunkId;
+    if (!stateReady || pushesInFlight.has(id)) return false;
+    const lifecycle = pushLifecycle(card);
+    if (lifecycle !== "replied" && lifecycle !== "confirmed") return false;
+    const textarea = card.querySelector("textarea[data-field='comment']");
+    const sent = pushWatermarks.get(id)?.pushed_comment;
+    if (!textarea || textarea === document.activeElement || !sent?.trim() || textarea.value !== sent) return false;
+
+    const archive = card.querySelector("[data-archived-comment]");
+    archive.querySelector("p").textContent = sent;
+    archive.hidden = false;
+    textarea.value = "";
+    const status = card.querySelector("select[data-field='status']");
+    if (status.value === "revise") status.value = "pending";
+    return true;
+  }
+
   function applyStateToUi(payload) {
     const items = (payload && payload.items) || {};
     for (const card of hunks) {
@@ -1076,6 +1116,128 @@ APP_SCRIPT = r"""
     }
   });
 
+  function patchHunk(card, patch) {
+    // The context controls and expanded previews are siblings of the lane grid.
+    const lanes = ".lane-grid > .panel:is([data-col-role='source'], [data-col-role='notes'], [data-col-role='proposal'])";
+    for (const lane of card.querySelectorAll(`${lanes} > .panel-content`)) {
+      const id = lane.parentElement.dataset.colId;
+      if (Object.hasOwn(patch.lanes, id) && lane.innerHTML !== patch.lanes[id]) lane.innerHTML = patch.lanes[id];
+    }
+    card.dataset.hunkHash = patch.hunk_hash;
+    card.dataset.round = String(patch.round);
+    card.querySelector("[data-hunk-status]").innerHTML = patch.status_badge;
+
+    const round = card.querySelector("[data-hunk-round]");
+    if (round) {
+      round.textContent = `第 ${patch.round} 轮`;
+      const reply = card.querySelector("[data-agent-reply]");
+      reply.querySelector("p").textContent = patch.agent_reply;
+      reply.hidden = !patch.agent_reply;
+      const history = card.querySelector("[data-reply-history]");
+      history.querySelector("summary").textContent = `查看历史轮次 (${patch.reply_history.length})`;
+      history.querySelector("ol").replaceChildren(...patch.reply_history.map(entry => {
+        const line = (tag, text) => {
+          const el = document.createElement(tag);
+          el.textContent = text;
+          return el;
+        };
+        const item = document.createElement("li");
+        item.append(line("strong", `第 ${entry.round} 轮`));
+        if (entry.at) item.append(line("small", entry.at));
+        if (entry.comment) item.append(line("p", `批注：${entry.comment}`));
+        item.append(line("p", `回复：${entry.reply}`));
+        return item;
+      }));
+      history.hidden = !patch.reply_history.length;
+    }
+
+    const archived = archivePushedComment(card);
+    refreshCardBadges(card);
+    if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      card.animate([{ boxShadow: "0 0 0 3px #5eead4" }, { boxShadow: "0 0 0 3px transparent" }],
+        { duration: 1050, easing: "ease-out" });
+    }
+    return archived;
+  }
+
+  function subscribeWorkspace(updateSessions) {
+    const es = new EventSource(apiUrl("events"));
+    const cards = new Map(hunks.map(card => [card.dataset.hunkId, card]));
+    const banner = document.getElementById("reload-banner");
+    const revisionLabel = document.querySelector("[data-review-revision]");
+    const pending = new Set();
+    let requested;
+    let reloadRequired = false;
+    function showReload() {
+      reloadRequired = true;
+      pending.clear();
+      banner.classList.add("visible");
+    }
+    function setRevision(revision) {
+      if (cfg.review_revision === revision) return;
+      cfg.review_revision = revision;
+      revisionLabel.textContent = revision.slice(0, 12);
+    }
+    async function fetchChanges() {
+      if (requested) return;
+      // One fetch at a time; any ID notified during it is fetched again rather than patched from an older response.
+      while (pending.size && !reloadRequired) {
+        requested = new Set(pending);
+        pending.clear();
+        try {
+          const ids = [...requested].map(encodeURIComponent).join(",");
+          const res = await fetch(`${apiUrl("hunks")}?ids=${ids}&structure=${cfg.structural_fingerprint}`);
+          if (res.status === 409) {
+            showReload();
+            return;
+          }
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json();
+          if (reloadRequired) return;
+          if (!pending.size) setRevision(data.review_revision);
+          let archived = false;
+          for (const id of requested) {
+            if (pending.has(id)) continue;
+            const card = cards.get(id);
+            const patch = data.hunks[id];
+            if (card.dataset.hunkHash !== patch.hunk_hash && patchHunk(card, patch)) archived = true;
+          }
+          if (archived) editState();
+          if (!pending.size) banner.classList.remove("visible");
+        } catch {
+          if (reloadRequired) return;
+          const newerNotification = pending.size > 0;
+          for (const id of requested) pending.add(id);
+          banner.classList.add("visible");
+          // Keep failed IDs for the next notification or reconnect instead of silently losing them.
+          if (!newerNotification) return;
+        } finally {
+          requested = null;
+        }
+      }
+    }
+    es.addEventListener("sessions", event => updateSessions(JSON.parse(event.data)));
+    es.addEventListener("reload", showReload);
+    es.addEventListener("workspace", event => {
+      if (reloadRequired) return;
+      const data = JSON.parse(event.data);
+      if (data.structural_fingerprint !== cfg.structural_fingerprint) {
+        showReload();
+        return;
+      }
+      for (const [id, card] of cards) {
+        if (requested?.has(id) || card.dataset.hunkHash !== data.hunk_hashes[id]) pending.add(id);
+      }
+      if (!pending.size) setRevision(data.review_revision);
+      fetchChanges();
+    });
+    es.addEventListener("hunks_updated", event => {
+      if (reloadRequired) return;
+      for (const id of JSON.parse(event.data).hunk_ids) pending.add(id);
+      fetchChanges();
+    });
+  }
+
   // Load state and listen for changes independently of the live-push Hub.
   async function initBackend() {
     if (!serverMode) {
@@ -1087,13 +1249,7 @@ APP_SCRIPT = r"""
     }
 
     const updateSessions = initLivePush();
-    try {
-      const es = new EventSource(apiUrl("events"));
-      es.addEventListener("reload", () => {
-        document.getElementById("reload-banner")?.classList.add("visible");
-      });
-      es.addEventListener("sessions", event => updateSessions(JSON.parse(event.data)));
-    } catch {}
+    try { subscribeWorkspace(updateSessions); } catch {}
 
     const retry = document.getElementById("retry-state");
     async function loadDiskState() {
@@ -1119,8 +1275,15 @@ APP_SCRIPT = r"""
       stateReady = true;
       for (const control of reviewControls) control.disabled = false;
       exportBtn.disabled = importBtn.disabled = false;
-      hunks.forEach(refreshPushControls);
       stateStatus.textContent = "已连接本地服务，修改自动保存。";
+      let archived = false;
+      for (const card of hunks) {
+        if (archivePushedComment(card)) {
+          refreshCardBadges(card);
+          archived = true;
+        } else refreshPushControls(card);
+      }
+      if (archived) editState();
     }
     retry.addEventListener("click", loadDiskState);
     await loadDiskState();
@@ -1249,7 +1412,6 @@ APP_SCRIPT = r"""
           row.pushed_comment = out.pushed_comment;
           if (row.ack_hunk_hash === oldAck) delete row.ack_hunk_hash;
           pushWatermarks.set(id, row);
-          editState();
         } catch (err) {
           report(`推送失败：${err.message}`, "error");
           return;
@@ -1257,6 +1419,9 @@ APP_SCRIPT = r"""
           pushesInFlight.delete(id);
           refreshPushControls(card);
         }
+        // The agent can update the card before the Hub returns the exact comment it sent.
+        if (archivePushedComment(card)) refreshCardBadges(card);
+        editState();
         if (await flushState()) report(`已推送此条意见到会话 ${sessionId.slice(0, 12)}…`, "ok");
         else report("已推送此条意见，但未能将推送记录保存到磁盘。", "error");
       });
@@ -1539,6 +1704,26 @@ def render_hunk_payload(hunk: dict, columns: list[dict]) -> dict:
     }
 
 
+def _render_hunk_feedback(payload: dict) -> str:
+    entries = []
+    for entry in payload["reply_history"]:
+        at = f'<small>{escape(entry["at"])}</small>' if entry["at"] else ""
+        comment = f'<p>批注：{escape(entry["comment"])}</p>' if entry["comment"] else ""
+        entries.append(
+            f'<li><strong>第 {entry["round"]} 轮</strong>{at}{comment}<p>回复：{escape(entry["reply"])}</p></li>'
+        )
+    reply = payload["agent_reply"]
+    return (
+        '<div class="hunk-feedback">'
+        '<details data-archived-comment hidden><summary>上轮已推送批注</summary><p></p></details>'
+        f'<aside class="agent-reply" data-agent-reply{" hidden" if not reply else ""}>'
+        f'<strong>Agent 回应</strong><p>{escape(reply)}</p></aside>'
+        f'<details data-reply-history{" hidden" if not entries else ""}>'
+        f'<summary>查看历史轮次 ({len(entries)})</summary><ol>{"".join(entries)}</ol></details>'
+        '</div>'
+    )
+
+
 def render_page(
     *,
     workspace_id: str,
@@ -1548,6 +1733,7 @@ def render_page(
     source_name: str,
     source_sha: str,
     review_revision: str,
+    structural_fingerprint: str,
     columns: list[dict],
     groups: list[dict],
     references: list[str],
@@ -1626,8 +1812,10 @@ def render_page(
                         )
                     panels_html.append(
                         f'<div class="panel" data-col-id="{cid}" data-col-role="comment">'
-                        f'<h4 class="panel-heading"><span>{label}</span></h4>'
+                        f'<h4 class="panel-heading"><span>{label}</span>'
+                        f'<span class="badge" data-hunk-round>第 {payload["round"]} 轮</span></h4>'
                         '<div class="panel-content">'
+                        f'{_render_hunk_feedback(payload)}'
                         '<div class="decision-controls">'
                         '<label>审阅状态'
                         f'<select data-field="status"{pending_state}>'
@@ -1733,6 +1921,7 @@ def render_page(
             "workspace_storage_id": workspace_storage_id,
             "source_sha256": source_sha,
             "review_revision": review_revision,
+            "structural_fingerprint": structural_fingerprint,
             "columns": columns,
             "server_mode": server_mode,
             "context_count": context_count,
@@ -1770,7 +1959,7 @@ def render_page(
 <header class="top-header">
   <h1>{escape(title)}</h1>
   <p class="intro">{escape(intro)}</p>
-  <p class="review-meta">{source_meta} ｜ 审阅版本：<code>{escape(review_revision[:12])}</code></p>
+  <p class="review-meta">{source_meta} ｜ 审阅版本：<code data-review-revision>{escape(review_revision[:12])}</code></p>
   <nav class="toc" aria-label="章节导航">{"".join(nav_links)}</nav>
 </header>
 

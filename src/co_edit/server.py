@@ -14,7 +14,7 @@ from shutil import copyfileobj
 from threading import Event, Lock, Thread
 from time import monotonic
 from typing import Any
-from urllib.parse import parse_qs, unquote
+from urllib.parse import parse_qs, unquote, unquote_plus
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
 
@@ -40,6 +40,7 @@ from .workspace import (
 
 _STATE_SCHEMA = "coedit-state/v1"
 _MAX_CONTEXT_COUNT = 20
+_WORKSPACE_READ_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, BadZipFile, ParseError)
 
 
 _STATE_TEXT_FIELDS = (
@@ -119,28 +120,48 @@ class WorkspaceMount:
         with self._state_lock:
             atomic_write_json(self.state_path, payload)
 
-    def revision_files(self) -> tuple[tuple[Path, int, int], ...]:
+    def revision_files(self) -> tuple[tuple[Path, int, int, int], ...]:
         paths = {manifest_path(self.directory)}
         try:
-            groups = workspace_groups(self.directory, read_manifest(self.directory))
+            manifest = read_manifest(self.directory)
+            for key in ("baseline_docx", "history_file"):
+                if isinstance(name := manifest.get(key), str) and name:
+                    paths.add(self.directory / name)
+            for group in workspace_groups(self.directory, manifest):
+                try:
+                    path = group_file_path(self.directory, group)
+                except (KeyError, OSError, ValueError, TypeError):
+                    continue
+                if path is not None:
+                    paths.add(path)
         except (OSError, ValueError, TypeError):
             # The manifest itself is still tracked while an editor is replacing or fixing it.
-            groups = []
-        for group in groups:
-            try:
-                path = group_file_path(self.directory, group)
-            except (KeyError, OSError, ValueError, TypeError):
-                continue
-            if path is not None and path.name != "state.json" and not path.name.endswith((".tmp", ".tmp.json")):
-                paths.add(path)
+            pass
         fingerprint = []
         for path in sorted(paths):
+            if path.name == "state.json" or path.name.endswith((".tmp", ".tmp.json")):
+                continue
             try:
                 info = path.stat()
             except OSError:
                 continue
-            fingerprint.append((path, info.st_mtime_ns, info.st_size))
+            fingerprint.append((path, info.st_mtime_ns, info.st_ctime_ns, info.st_size))
         return tuple(fingerprint)
+
+
+@dataclass(frozen=True)
+class _ReviewVersion:
+    review_revision: str
+    structural_fingerprint: str
+    hunk_hashes: dict[str, str]
+
+    @classmethod
+    def read(cls, mount: WorkspaceMount) -> _ReviewVersion | None:
+        try:
+            snapshot = mount.snapshot()
+        except _WORKSPACE_READ_ERRORS:
+            return None
+        return cls(snapshot.review_revision, snapshot.structural_fingerprint, snapshot.hunk_hashes)
 
 
 def _mount_workspaces(workspaces: Sequence[str | Path]) -> dict[str, WorkspaceMount]:
@@ -379,12 +400,44 @@ class WorkspaceRequestHandler(BaseHTTPRequestHandler):
         else:
             self._send_json(200, context)
 
-    def _send_session_event(self, snapshot: dict) -> None:
-        data = json.dumps(snapshot, ensure_ascii=False)
-        self.wfile.write(f"event: sessions\ndata: {data}\n\n".encode("utf-8"))
+    def _send_hunks(self, mount: WorkspaceMount) -> None:
+        try:
+            raw_query = self.path.partition("?")[2]
+            query = parse_qs(raw_query, keep_blank_values=True, max_num_fields=8)
+            raw_ids = [raw for key, _, raw in (field.partition("=") for field in raw_query.split("&"))
+                       if unquote_plus(key) == "ids"]
+            ids = [unquote_plus(part) for part in raw_ids[0].split(",")] if len(raw_ids) == 1 else []
+            if not ids or any(not hunk_id.strip() for hunk_id in ids):
+                raise ValueError("ids must be a comma-separated list of non-empty hunk IDs")
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        try:
+            snapshot = mount.snapshot()
+            if "structure" in query and query["structure"] != [snapshot.structural_fingerprint]:
+                self._send_json(409, {"ok": False, "error": "workspace structure changed"})
+                return
+            # A literal comma delimits IDs; also accept clients encoding an entire CSV value.
+            if len(ids) == 1 and ids[0] not in snapshot.hunks and "," in ids[0]:
+                ids = ids[0].split(",")
+                if any(not hunk_id.strip() for hunk_id in ids):
+                    self._send_json(400, {"ok": False, "error": "ids must not contain empty hunk IDs"})
+                    return
+            if unknown := next((hunk_id for hunk_id in ids if hunk_id not in snapshot.hunks), None):
+                self._send_json(404, {"ok": False, "error": f"unknown hunk ID: {unknown}"})
+                return
+            hunks = {hunk_id: snapshot.hunk_payload(hunk_id) for hunk_id in dict.fromkeys(ids)}
+        except _WORKSPACE_READ_ERRORS as exc:
+            self._send_json(500, {"ok": False, "error": str(exc)})
+        else:
+            self._send_json(200, {"review_revision": snapshot.review_revision, "hunks": hunks})
+
+    def _send_event(self, name: str, payload: dict) -> None:
+        data = json.dumps(payload, ensure_ascii=False)
+        self.wfile.write(f"event: {name}\ndata: {data}\n\n".encode("utf-8"))
 
     def _events(self, mount: WorkspaceMount) -> None:
-        fingerprint = mount.revision_files()
+        reload_payload = {"reason": "structure"}
         sessions_version, snapshot = self.server.session_snapshot()
         try:
             self.send_response(200)
@@ -392,21 +445,40 @@ class WorkspaceRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
             self.wfile.write(b": connected\n\n")
-            self._send_session_event(snapshot)
+            self._send_event("sessions", snapshot)
+            fingerprint = mount.revision_files()
+            review = _ReviewVersion.read(mount)
+            # Every connection, including a reconnect, reconciles with the page's rendered hashes.
+            if review is None:
+                self._send_event("reload", reload_payload)
+            else:
+                self._send_event("workspace", vars(review))
             last_send = monotonic()
             while not self.server.stopping.wait(0.25):
                 current = mount.revision_files()
                 now = monotonic()
                 version, snapshot = self.server.session_snapshot()
                 if version != sessions_version:
-                    self._send_session_event(snapshot)
+                    self._send_event("sessions", snapshot)
                     sessions_version = version
                     last_send = now
                 if current != fingerprint:
                     fingerprint = current
-                    self.wfile.write(b"event: reload\ndata: {}\n\n")
-                    last_send = now
-                elif now - last_send >= 1:
+                    updated = _ReviewVersion.read(mount)
+                    if (updated is None or review is None
+                            or updated.structural_fingerprint != review.structural_fingerprint):
+                        self._send_event("reload", reload_payload)
+                        last_send = now
+                    else:
+                        changed = [hunk_id for hunk_id, hunk_hash in updated.hunk_hashes.items()
+                                   if review.hunk_hashes.get(hunk_id) != hunk_hash]
+                        if changed:
+                            self._send_event("hunks_updated", {
+                                "hunk_ids": changed, "review_revision": updated.review_revision,
+                            })
+                            last_send = now
+                    review = updated
+                if now - last_send >= 1:
                     self.wfile.write(b": keep-alive\n\n")
                     last_send = now
         except OSError:
@@ -449,6 +521,8 @@ class WorkspaceRequestHandler(BaseHTTPRequestHandler):
             self._send_asset(mount, route)
         elif route == "api/context":
             self._send_context(mount)
+        elif route == "api/hunks":
+            self._send_hunks(mount)
         elif route == "api/state":
             try:
                 state = mount.read_state()
