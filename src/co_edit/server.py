@@ -40,12 +40,19 @@ _STATE_SCHEMA = "coedit-state/v1"
 _MAX_CONTEXT_COUNT = 20
 
 
+_STATE_TEXT_FIELDS = (
+    "status", "choice", "comment", "pushed_at", "pushed_hunk_hash", "pushed_comment", "ack_hunk_hash",
+)
+
+
 def _valid_state(payload: object) -> bool:
     if not isinstance(payload, dict) or payload.get("schema") != _STATE_SCHEMA:
         return False
     items = payload.get("items")
     return isinstance(items, dict) and all(
-        isinstance(row, dict) and all(isinstance(row.get(key, ""), str) for key in ("status", "choice", "comment"))
+        isinstance(row, dict)
+        and all(isinstance(row.get(key, ""), str) for key in _STATE_TEXT_FIELDS)
+        and ("pushed_round" not in row or type(row["pushed_round"]) is int)
         for row in items.values()
     )
 

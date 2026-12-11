@@ -8,6 +8,7 @@ import os
 import re
 from base64 import b64encode
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
@@ -15,7 +16,15 @@ from urllib.parse import quote
 
 from .assets import normalize_asset_mounts, resolve_asset_reference, static_asset_url
 from .docx_source import AnchorSelection, WordSource
-from .ui_template import ProposalFigure, ProposalTable, _paragraphs_html, render_page, render_proposal_body, sanitize_source_html
+from .ui_template import (
+    ProposalFigure,
+    ProposalTable,
+    _paragraphs_html,
+    render_hunk_payload,
+    render_page,
+    render_proposal_body,
+    sanitize_source_html,
+)
 
 DEFAULT_CONTEXT_COUNT = 3
 
@@ -28,6 +37,37 @@ _FIGURE_MIMES = {
     ".svg": "image/svg+xml",
     ".webp": "image/webp",
 }
+
+
+@dataclass(frozen=True)
+class WorkspaceSnapshot:
+    """Normalized workspace data for full-page, push, and incremental review requests."""
+
+    workspace_id: str
+    manifest_path: Path
+    title: str
+    intro: str
+    source_name: str
+    source_sha256: str
+    review_revision: str
+    structural_fingerprint: str
+    columns: list[dict]
+    groups: list[dict]
+    hunks: dict[str, dict]
+    references: list[str]
+    history: list[dict]
+    asset_mounts: dict[str, Path]
+    hunk_anchor_metadata: dict[str, dict]
+    default_session_id: str
+
+    @property
+    def hunk_hashes(self) -> dict[str, str]:
+        """Return the per-hunk content identities in workspace display order."""
+        return {hunk_id: hunk["hunk_hash"] for hunk_id, hunk in self.hunks.items()}
+
+    def hunk_payload(self, hunk_id: str) -> dict:
+        """Render one hunk for a patch; raise KeyError if the ID is unknown."""
+        return render_hunk_payload(self.hunks[hunk_id], self.columns)
 
 
 def default_workspace_slug(directory: Path) -> str:
@@ -65,6 +105,19 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _json_proposal_block(block: object) -> tuple:
+    if isinstance(block, ProposalTable):
+        return ("table", block.caption, block.headers, block.rows)
+    if isinstance(block, ProposalFigure):
+        return ("figure", block.src, block.caption, block.alt)
+    raise TypeError(f"{type(block).__name__} is not a JSON value or proposal block")
+
+
+def _sha256_json(value: object) -> str:
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), default=_json_proposal_block)
+    return hashlib.sha256(encoded.encode("ascii")).hexdigest()
 
 
 def atomic_write_json(path: Path, data: Any) -> None:
@@ -267,12 +320,12 @@ def group_file_path(workspace_dir: Path, group: dict) -> Path | None:
     return path
 
 
-def _read_group(workspace_dir: Path, group: dict) -> tuple[list[dict], bytes]:
+def _read_group(workspace_dir: Path, group: dict) -> tuple[list[dict], bytes, Path | None]:
     path = group_file_path(workspace_dir, group)
     if path is None:
-        return group["hunks"], b""
+        return group["hunks"], b"", None
     raw = path.read_bytes()
-    return json.loads(raw.decode("utf-8-sig")), raw
+    return json.loads(raw.decode("utf-8-sig")), raw, path
 
 
 def _resolve_hunk_anchors(source: WordSource | None, row: dict, where: str) -> list[AnchorSelection]:
@@ -293,13 +346,45 @@ def _update_proposal_keys(keys: dict[str, None], row: dict) -> None:
             keys[key] = None
 
 
+def _positive_round(value: object, where: str) -> int:
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{where} must be a positive integer")
+    return value
+
+
+def _reply_text(value: object, where: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{where} must be text")
+    return value
+
+
+def _round_feedback(row: dict, where: str) -> dict:
+    round_number = _positive_round(row.get("round", 1), f"{where}.round")
+    reply = _reply_text(row.get("agent_reply", ""), f"{where}.agent_reply")
+    history = row.get("reply_history", [])
+    if not isinstance(history, list):
+        raise ValueError(f"{where}.reply_history must be an array")
+    normalized_history = []
+    for index, entry in enumerate(history):
+        at = f"{where}.reply_history[{index}]"
+        if not isinstance(entry, dict):
+            raise ValueError(f"{at} must be an object")
+        normalized_history.append({
+            "round": _positive_round(entry.get("round"), f"{at}.round"),
+            "comment": _reply_text(entry.get("comment", ""), f"{at}.comment"),
+            "reply": _reply_text(entry.get("reply"), f"{at}.reply"),
+            "at": _reply_text(entry.get("at", ""), f"{at}.at"),
+        })
+    return {"round": round_number, "agent_reply": reply, "reply_history": normalized_history}
+
+
 def load_wake_metadata(workspace_dir: Path, workspace_id: str) -> dict:
     """Read the labels for a wake digest without rendering sources or figures."""
     manifest = read_manifest(workspace_dir)
     hunk_titles: dict[str, str] = {}
     proposal_keys: dict[str, None] = {}
     for group in workspace_groups(workspace_dir, manifest):
-        rows, _ = _read_group(workspace_dir, group)
+        rows, _, _ = _read_group(workspace_dir, group)
         for row in rows:
             hunk_id = str(row["id"])
             hunk_titles[hunk_id] = str(row.get("title") or hunk_id)
@@ -312,7 +397,7 @@ def load_wake_metadata(workspace_dir: Path, workspace_id: str) -> dict:
     }
 
 
-def load_workspace(
+def load_workspace_snapshot(
     workspace_dir: Path,
     *,
     assets_dir: Path | None,
@@ -322,11 +407,9 @@ def load_workspace(
     inline_assets: bool = False,
     server_mode: bool = False,
     default_session_id: str = "",
-    session_rows: list[dict[str, str]] | None = None,
     workspace_name: str | None = None,
-    url_prefix: str = "",
-) -> tuple[str, dict]:
-    """Load coedit.json (or legacy review.json) and render full HTML + metadata."""
+) -> WorkspaceSnapshot:
+    """Read a workspace without rendering the full page."""
     manifest = read_manifest(workspace_dir)
     workspace_id = workspace_name or manifest_workspace_slug(workspace_dir, manifest)
     title = str(manifest.get("title") or workspace_id)
@@ -356,7 +439,9 @@ def load_workspace(
 
     all_proposal_keys: dict[str, None] = {}
     has_any_notes = False
+    hunks_by_id: dict[str, dict] = {}
     loaded_groups: list[dict] = []
+    group_structure: list[dict] = []
     hunk_anchor_metadata: dict[str, dict] = {}
     rev_hasher = hashlib.sha256()
     rev_hasher.update(source_sha.encode("utf-8"))
@@ -365,8 +450,9 @@ def load_workspace(
     for g in workspace_groups(workspace_dir, manifest):
         gid = str(g["id"])
         gtitle = str(g.get("title") or gid)
-        rows, raw_bytes = _read_group(workspace_dir, g)
+        rows, raw_bytes, group_file = _read_group(workspace_dir, g)
         rev_hasher.update(raw_bytes)
+        hunk_structure: list[tuple] = []
 
         hunks_out: list[dict] = []
         for idx, row in enumerate(rows):
@@ -400,7 +486,7 @@ def load_workspace(
             anchor_metadata = {key: row[key] for key in ("para_id", "anchor_meta") if key in row}
             if anchor_metadata:
                 hunk_anchor_metadata[hid] = anchor_metadata
-            hunks_out.append({
+            hunk = {
                 "id": hid,
                 "title": str(row.get("title") or hid),
                 "status": str(row.get("status") or ""),
@@ -409,8 +495,22 @@ def load_workspace(
                 "proposals": proposals,
                 "context_bounds": context_bounds,
                 **anchor_metadata,
-            })
+                **_round_feedback(row, where),
+                "anchors": row.get("anchors", []),
+            }
+            hunk["hunk_hash"] = _sha256_json(hunk)
+            hunk["group_file"] = group_file
+            # Titles and context controls sit outside the lanes that a hot patch replaces.
+            hunk_structure.append((hid, hunk["title"], context_bounds))
+            hunks_by_id[hid] = hunk
+            hunks_out.append(hunk)
         loaded_groups.append({"id": gid, "title": gtitle, "hunks": hunks_out})
+        group_structure.append({
+            "id": gid,
+            "title": gtitle,
+            "file": group_file.relative_to(workspace_dir.resolve()).as_posix() if group_file is not None else None,
+            "hunks": hunk_structure,
+        })
 
     columns = _normalize_columns(manifest.get("columns"), list(all_proposal_keys), has_any_notes)
     history: list[dict] = []
@@ -423,35 +523,88 @@ def load_workspace(
 
     refs = list(manifest.get("refs") or [])
     review_revision = rev_hasher.hexdigest()
-
-    html = render_page(
+    structural_fingerprint = _sha256_json({
+        "manifest": {key: value for key, value in manifest.items() if key != "groups"},
+        "groups": group_structure,
+        "columns": columns,
+        "baseline_sha256": source_sha,
+        "history": history,
+    })
+    return WorkspaceSnapshot(
         workspace_id=workspace_id,
-        workspace_storage_id=hashlib.sha256(os.fsencode(os.path.normcase(workspace_dir.resolve()))).hexdigest(),
+        manifest_path=manifest_path(workspace_dir),
         title=title,
         intro=intro,
         source_name=source_name,
-        source_sha=source_sha,
+        source_sha256=source_sha,
         review_revision=review_revision,
+        structural_fingerprint=structural_fingerprint,
         columns=columns,
         groups=loaded_groups,
+        hunks=hunks_by_id,
         references=refs,
         history=history,
+        asset_mounts=asset_mounts,
+        hunk_anchor_metadata=hunk_anchor_metadata,
+        default_session_id=configured_session_id(manifest, default_session_id),
+    )
+
+
+def load_workspace(
+    workspace_dir: Path,
+    *,
+    assets_dir: Path | None,
+    assets_url_prefix: str = "assets",
+    mounts_url_prefix: str = "/mounts",
+    output_dir: Path | None = None,
+    inline_assets: bool = False,
+    server_mode: bool = False,
+    default_session_id: str = "",
+    session_rows: list[dict[str, str]] | None = None,
+    workspace_name: str | None = None,
+    url_prefix: str = "",
+) -> tuple[str, dict]:
+    """Load coedit.json (or legacy review.json) and render full HTML + metadata."""
+    snapshot = load_workspace_snapshot(
+        workspace_dir,
+        assets_dir=assets_dir,
+        assets_url_prefix=assets_url_prefix,
+        mounts_url_prefix=mounts_url_prefix,
+        output_dir=output_dir,
+        inline_assets=inline_assets,
+        server_mode=server_mode,
+        default_session_id=default_session_id,
+        workspace_name=workspace_name,
+    )
+
+    html = render_page(
+        workspace_id=snapshot.workspace_id,
+        workspace_storage_id=hashlib.sha256(os.fsencode(os.path.normcase(workspace_dir.resolve()))).hexdigest(),
+        title=snapshot.title,
+        intro=snapshot.intro,
+        source_name=snapshot.source_name,
+        source_sha=snapshot.source_sha256,
+        review_revision=snapshot.review_revision,
+        columns=snapshot.columns,
+        groups=snapshot.groups,
+        references=snapshot.references,
+        history=snapshot.history,
         server_mode=server_mode,
         context_count=DEFAULT_CONTEXT_COUNT,
-        default_session_id=configured_session_id(manifest, default_session_id),
+        default_session_id=snapshot.default_session_id,
         session_rows=session_rows,
         url_prefix=url_prefix,
     )
     meta = {
-        "workspace_id": workspace_id,
-        "title": title,
-        "source_name": source_name,
-        "source_sha256": source_sha,
-        "review_revision": review_revision,
-        "columns": columns,
-        "asset_mounts": asset_mounts,
-        "hunk_titles": {h["id"]: h["title"] for g in loaded_groups for h in g["hunks"]},
-        "hunk_anchor_metadata": hunk_anchor_metadata,
+        "workspace_id": snapshot.workspace_id,
+        "title": snapshot.title,
+        "source_name": snapshot.source_name,
+        "source_sha256": snapshot.source_sha256,
+        "review_revision": snapshot.review_revision,
+        "columns": snapshot.columns,
+        "asset_mounts": snapshot.asset_mounts,
+        "hunk_titles": {hunk_id: hunk["title"] for hunk_id, hunk in snapshot.hunks.items()},
+        "hunk_anchor_metadata": snapshot.hunk_anchor_metadata,
     }
     return html, meta
 
@@ -477,7 +630,7 @@ def load_context(
             static_dir=workspace_dir, inline_assets=False, server_mode=True,
         )
         for group in workspace_groups(workspace_dir, manifest):
-            rows, _ = _read_group(workspace_dir, group)
+            rows, _, _ = _read_group(workspace_dir, group)
             for index, row in enumerate(rows):
                 where = f"{group['id']}[{index}]"
                 selections = _resolve_hunk_anchors(source, row, where)

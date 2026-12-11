@@ -1427,6 +1427,33 @@ def _session_options(configured_id: str, sessions: list[dict[str, str]]) -> str:
     return "".join(options)
 
 
+def render_hunk_payload(hunk: dict, columns: list[dict]) -> dict:
+    """Render an agent-owned hunk's replaceable lanes and feedback, excluding reviewer state."""
+    lanes: dict[str, str] = {}
+    for col in columns:
+        column_id, role = col["id"], col["role"]
+        if role == "source":
+            lanes[column_id] = hunk["source_html"]
+        elif role == "notes":
+            notes = hunk["notes"]
+            lanes[column_id] = (
+                f'<aside class="editor-note">{_paragraphs_html(notes)}</aside>'
+                if notes
+                else '<p class="review-meta">本项无额外评注。</p>'
+            )
+        elif role == "proposal":
+            lanes[column_id] = render_proposal_body(hunk["proposals"].get(column_id, []))
+    status = hunk["status"]
+    return {
+        "hunk_hash": hunk["hunk_hash"],
+        "round": hunk["round"],
+        "agent_reply": hunk["agent_reply"],
+        "reply_history": hunk["reply_history"],
+        "lanes": lanes,
+        "status_badge": f'<span class="badge">{escape(status)}</span>' if status else "",
+    }
+
+
 def render_page(
     *,
     workspace_id: str,
@@ -1476,38 +1503,21 @@ def render_page(
         for h in g["hunks"]:
             hid = escape(h["id"])
             card_id = f"hunk-{hid}"
+            payload = render_hunk_payload(h, columns)
             panels_html: list[str] = []
             for col in columns:
                 cid = escape(col["id"])
                 role = col["role"]
                 label = escape(col["label"])
-                if role == "source":
-                    body = h["source_html"]
+                if role in ("source", "notes", "proposal"):
+                    variant = chosen = ""
+                    if role == "proposal":
+                        variant = f' data-variant-idx="{proposal_variants[col["id"]]}"'
+                        chosen = '<span class="chosen-pill">已选定</span>'
                     panels_html.append(
-                        f'<div class="panel" data-col-id="{cid}" data-col-role="source">'
-                        f'<h4 class="panel-heading"><span>{label}</span></h4>'
-                        f'<div class="panel-content">{body}</div></div>'
-                    )
-                elif role == "notes":
-                    notes_list = h.get("notes") or []
-                    body = (
-                        f'<aside class="editor-note">{_paragraphs_html(notes_list)}</aside>'
-                        if notes_list
-                        else '<p class="review-meta">本项无额外评注。</p>'
-                    )
-                    panels_html.append(
-                        f'<div class="panel" data-col-id="{cid}" data-col-role="notes">'
-                        f'<h4 class="panel-heading"><span>{label}</span></h4>'
-                        f'<div class="panel-content">{body}</div></div>'
-                    )
-                elif role == "proposal":
-                    prop_lines = h["proposals"].get(col["id"], [])
-                    body = render_proposal_body(prop_lines)
-                    panels_html.append(
-                        f'<div class="panel" data-col-id="{cid}" data-col-role="proposal"'
-                        f' data-variant-idx="{proposal_variants[col["id"]]}">'
-                        f'<h4 class="panel-heading"><span>{label}</span><span class="chosen-pill">已选定</span></h4>'
-                        f'<div class="panel-content">{body}</div></div>'
+                        f'<div class="panel" data-col-id="{cid}" data-col-role="{role}"{variant}>'
+                        f'<h4 class="panel-heading"><span>{label}</span>{chosen}</h4>'
+                        f'<div class="panel-content">{payload["lanes"][col["id"]]}</div></div>'
                     )
                 elif role == "comment":
                     choice_control = ""
@@ -1540,7 +1550,6 @@ def render_page(
                         '</div></div>'
                     )
 
-            status_badge = f'<span class="badge">{escape(h["status"])}</span>' if h.get("status") else ""
             before_controls = after_controls = ""
             if bounds := h.get("context_bounds"):
                 if server_mode:
@@ -1552,10 +1561,12 @@ def render_page(
                     after_controls = '<p class="context-bar">离线页面不包含可展开的原文上下文；请通过本地审阅服务查看。</p>'
             cards_html.append(
                 f'<article class="review-section" id="{card_id}" tabindex="-1"'
-                f' data-hunk-id="{hid}" data-group="{escape(g["id"])}">'
+                f' data-hunk-id="{hid}" data-group="{escape(g["id"])}"'
+                f' data-hunk-hash="{payload["hunk_hash"]}" data-round="{payload["round"]}">'
                 '<div class="hunk-header">'
                 f'<h3>{escape(h["title"])}</h3>'
-                f'<div class="hunk-badges">{status_badge}<span class="badge js-decision-badge">待审阅</span></div>'
+                f'<div class="hunk-badges"><span data-hunk-status>{payload["status_badge"]}</span>'
+                '<span class="badge js-decision-badge">待审阅</span></div>'
                 '</div>'
                 f'{before_controls}<div class="lane-grid">{"".join(panels_html)}</div>{after_controls}'
                 '</article>'
